@@ -435,6 +435,25 @@ def attachment_message(source, sources):
     return messages[0] if len(messages) == 1 else None
 
 
+def outer_signature_message(source, sources):
+    """Resolve the parser's MIME signature association to the original message."""
+    if (source.get("outerSignatureImage") is not True or source.get("sourceType") != "attachment"
+            or source.get("status") != "read" or source.get("contentId")
+            or not source.get("imageTextRegions")):
+        return None
+    parent = parent_email(source, sources)
+    if (not parent or source.get("parentSourceId") != parent["sourceId"]
+            or parent.get("parentSourceId") or parent.get("attachedEmail")
+            or source.get("observedAt") != parent.get("observedAt")):
+        return None
+    message = _head_message(parent)
+    if (message and message["sender"] and message["sentAt"]
+            and message["sentAt"] == source.get("observedAt")
+            and any(internal_address(address) for address in message["recipients"])):
+        return message
+    return None
+
+
 def client_evidence_applies(evidence, source, sources, context, contains):
     """Company/contact/date must belong to the same selected client message."""
     parent = parent_email(source, sources)
@@ -443,6 +462,10 @@ def client_evidence_applies(evidence, source, sources, context, contains):
             or source.get("parentSourceId") is not None and source_parent_chain(source, sources) is None
             or parent and parent.get("attachedEmail")):
         return False  # Attached correspondents do not replace the outer requester.
+    if evidence["field"] == "Company" and source.get("outerSignatureImage") is True:
+        message = outer_signature_message(source, sources)
+        return bool(context and message and evidence["request_role"] in {"direct_request", "document"}
+                    and _client_message_applies(evidence, message, context))
     if context is None:
         parent = source if source.get("sourceType") == "email_body" else parent_email(source, sources)
         messages = source_email_messages(parent) if parent else []
@@ -454,7 +477,6 @@ def client_evidence_applies(evidence, source, sources, context, contains):
                    for message in source_email_messages(source))
     if source.get("sourceType") == "reviewed_crm":
         return evidence["request_role"] == "direct_request"
-    parent = parent_email(source, sources)
     if parent and source.get("contentId"):
         messages = attachment_messages(source, sources)
         return (any(_client_message_applies(evidence, message, context) for message in messages)

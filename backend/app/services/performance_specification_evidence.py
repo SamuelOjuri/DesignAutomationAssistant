@@ -18,7 +18,8 @@ from .specification_semantics import (
 )
 from .specification_request_context import (
     ADOPTED_MESSAGE_PRIORITY, ADOPTED_THREAD_PRIORITY, CLIENT_FIELDS, attachment_message, client_evidence_applies,
-    parent_email, parse_outlook_gmt_date, select_client_request, source_email_messages, technical_evidence_context,
+    outer_signature_message, parent_email, parse_outlook_gmt_date, select_client_request, source_email_messages,
+    technical_evidence_context,
 )
 from .specification_image_text import literal_source_texts
 
@@ -456,7 +457,8 @@ def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_reference
                        and evidence["request_role"] == "direct_request" else None)
         if label in CLIENT_FIELDS and client_request:
             observed_at = client_request["sentAt"]
-        containing = attachment_message(source, sources)
+        signature = outer_signature_message(source, sources) if label == "Company" else None
+        containing = signature or attachment_message(source, sources)
         if containing:
             observed_at = containing["sentAt"]
         adopted_context = technical_context[0] in {ADOPTED_MESSAGE_PRIORITY, ADOPTED_THREAD_PRIORITY}
@@ -477,6 +479,7 @@ def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_reference
                     and evidence["request_role"] in {message["requestRole"], "document"}
                     for message in messages))
                 if (not message_verified
+                        or (signature and _normal(evidence["message_date"]) != _normal(signature["sentDate"]))
                         or (source.get("contentId") and not _has_parent_request_date(evidence, source, sources))
                         or (not any(_normal(evidence["message_date"]) in _normal(text) for text in literal_source_texts(source))
                      and not _has_parent_request_date(evidence, source, sources))

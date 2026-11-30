@@ -12,6 +12,7 @@ from backend.app.services.performance_specification_evidence import resolve_emai
 from backend.app.services.specification_failures import SpecificationEvidenceError
 from backend.app.services.specification_recovery import extraction_payload
 from backend.app.services.specification_request_context import attachment_message, select_client_request
+from backend.tests.pdf_helpers import pdf_bytes
 from backend.tests.test_specification_evidence import candidate, extraction, source, OBSERVED, SENT
 from backend.tests.test_specification_publication_hardening import parameters, extract_twice
 from backend.tests.test_specification_sources import image_bytes
@@ -29,14 +30,123 @@ def email_with_alternatives(plain, html):
     return message.as_bytes()
 
 
-def manifest_from_email(content):
+def manifest_from_email(content, *, source_prefix='asset:1', observed_at=OBSERVED):
     metadata, manifest = {}, []
     header, body, attachments, inline = process_email_content(content, 'request.eml', source_metadata=metadata)
     client = SimpleNamespace(max_attachment_workers=1, process_image=lambda *_:
-                             '[TEXT REGION 1]\nExample Roofing\n[/TEXT REGION 1]')
+                             '[TEXT REGION 1]\nExample Roofing\n[/TEXT REGION 1]',
+                             process_pdf=lambda *_: 'Drawing Studio')
     extract_text_from_email(header + '\n' + body, attachments, extractor=client, inline_images=inline,
-                            manifest=manifest, source_prefix='asset:1', observed_at=OBSERVED, source_metadata=metadata)
+                            manifest=manifest, source_prefix=source_prefix, observed_at=observed_at,
+                            source_metadata=metadata)
     return manifest
+
+
+PRIOR_SENT = 'Thu, 29 Oct 2026 10:00:00 +0000'
+PRIOR_OBSERVED = '2026-10-29T10:00:00+00:00'
+
+
+def split_signature_email(*, sender='alex@client.example', placement='signature'):
+    message = EmailMessage()
+    message['From'] = f'Alex Example <{sender}>'
+    message['To'] = 'sales@taperedplus.co.uk'
+    message['Date'] = PRIOR_SENT
+    message['Subject'] = 'Re: Example Roof'
+    message.set_content(f'Please revise the drawing.\n\nKind regards\nAlex Example\n{sender}')
+    message.make_alternative()
+
+    mixed = EmailMessage()
+    mixed.make_mixed()
+    message.attach(mixed)
+
+    def add_html(html):
+        part = EmailMessage()
+        part.set_content(html, subtype='html')
+        mixed.attach(part)
+
+    quote = ('<p>On 28 October 2026, at 09:00, Sales &lt;sales@taperedplus.co.uk&gt; wrote:</p>'
+             '<blockquote>See the earlier drawing.</blockquote>')
+    add_html('<p>Please revise the drawing.</p>')
+    mixed.add_attachment(pdf_bytes(), maintype='application', subtype='pdf', filename='drawing.pdf')
+    if placement == 'quoted':
+        add_html(quote)
+    add_html(f'<div>Kind regards<br>Alex Example<br>+44 7700 900123<br>'
+             f'<a href="mailto:{sender}">{sender}</a><br>www.client.example</div>')
+    mixed.add_attachment(image_bytes('PNG', animated=False), maintype='image', subtype='png',
+                         disposition='attachment' if placement == 'attachment' else 'inline', filename='logo.png')
+    if placement == 'ambiguous':
+        mixed.add_attachment(image_bytes('PNG', animated=False), maintype='image', subtype='png',
+                             disposition='inline', filename='second-logo.png')
+    add_html('<p>More information.</p>' if placement == 'no_boundary' else quote)
+    return message.as_bytes()
+
+
+def latest_reply_manifest():
+    message = EmailMessage()
+    message['From'] = 'Alex Example <alex@client.example>'
+    message['To'] = 'sales@taperedplus.co.uk'
+    message['Date'] = SENT
+    message['Subject'] = 'Re: Example Roof'
+    message.set_content('Please use the revised drawing at 1:50.')
+    return manifest_from_email(message.as_bytes(), source_prefix='asset:2')
+
+
+@pytest.mark.parametrize('message_date', [None, PRIOR_SENT])
+def test_split_outer_signature_without_cid_identifies_latest_same_sender_request(message_date):
+    earlier = manifest_from_email(split_signature_email(), observed_at=PRIOR_OBSERVED)
+    latest = latest_reply_manifest()
+    old_body, drawing, logo = earlier
+    assert logo['parentSourceId'] == old_body['sourceId']
+    assert logo['outerSignatureImage'] is True and 'contentId' not in logo
+    assert not drawing.get('outerSignatureImage')
+    assert select_client_request([*earlier, *latest])['sourceId'] == latest[0]['sourceId']
+
+    facts = [
+        candidate('Company', 'Example Roofing', 'Example Roofing', source_id=logo['sourceId'],
+                  location='TEXT REGION 1', message_date=message_date),
+        candidate('Company', 'Drawing Studio', 'Drawing Studio', source_id=drawing['sourceId'],
+                  request_role='direct_request'),
+        candidate('Date Received', '2026-10-30', f'Date: {SENT}', source_id=latest[0]['sourceId'],
+                  request_role='direct_request', message_date=SENT),
+        candidate('Scale', '1:50', 'Please use the revised drawing at 1:50.', source_id=latest[0]['sourceId'],
+                  request_role='direct_request'),
+    ]
+    raw, provenance, issues = resolve_email_evidence(extraction([*earlier, *latest], facts))
+    assert raw['Company'] == 'Example Roofing'
+    assert raw['Date Received'] == '2026-10-30'
+    assert raw['Scale'] == '1:50' and not issues
+    assert provenance['Company']['selected']['source_id'] == logo['sourceId']
+    assert provenance['Company']['excludedCandidates'][0]['source_id'] == drawing['sourceId']
+    assert provenance['Date Received']['selected']['observedAt'] == OBSERVED
+
+
+@pytest.mark.parametrize('placement', ['quoted', 'attachment', 'ambiguous', 'no_boundary'])
+def test_split_signature_without_proven_outer_placement_does_not_supply_company(placement):
+    earlier = manifest_from_email(split_signature_email(placement=placement), observed_at=PRIOR_OBSERVED)
+    logo = next(record for record in earlier if record['filename'] == 'logo.png')
+    assert not any(record.get('outerSignatureImage') for record in earlier)
+    fact = candidate('Company', 'Example Roofing', 'Example Roofing', source_id=logo['sourceId'])
+    raw, provenance, _ = resolve_email_evidence(extraction([*earlier, *latest_reply_manifest()], [fact]))
+    assert raw['Company'] is None and provenance['Company']['excludedCandidates']
+
+
+def test_split_outer_signature_without_cid_cannot_identify_another_requester_on_same_domain():
+    earlier = manifest_from_email(split_signature_email(sender='other@client.example'), observed_at=PRIOR_OBSERVED)
+    logo = next(record for record in earlier if record['filename'] == 'logo.png')
+    assert logo['outerSignatureImage'] is True
+    fact = candidate('Company', 'Example Roofing', 'Example Roofing', source_id=logo['sourceId'])
+    raw, provenance, _ = resolve_email_evidence(extraction([*earlier, *latest_reply_manifest()], [fact]))
+    assert raw['Company'] is None and provenance['Company']['excludedCandidates']
+
+
+def test_split_outer_signature_without_cid_cannot_claim_another_message_date():
+    earlier = manifest_from_email(split_signature_email(), observed_at=PRIOR_OBSERVED)
+    logo = next(record for record in earlier if record['filename'] == 'logo.png')
+    assert logo['outerSignatureImage'] is True
+    fact = candidate('Company', 'Example Roofing', 'Example Roofing', source_id=logo['sourceId'],
+                     message_date=SENT)
+    raw, _, _ = resolve_email_evidence(extraction([*earlier, *latest_reply_manifest()], [fact]))
+    assert raw['Company'] is None
 
 
 def test_html_cid_recovers_signature_association_missing_from_plain_alternative():

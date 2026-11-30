@@ -6,8 +6,9 @@ import binascii
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email import policy
+from email.message import EmailMessage
 from email.parser import BytesParser
-from email.utils import parsedate_to_datetime
+from email.utils import getaddresses, parsedate_to_datetime
 import hashlib
 import io
 import re
@@ -32,6 +33,16 @@ from ..source_text import clean_source_text
 MAX_ATTACHED_EMAIL_DEPTH = 3
 MAX_ATTACHED_EMAIL_MESSAGES = 20
 MAX_EMAIL_ATTACHMENTS = 200
+_IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".gif", ".bmp")
+_SIGN_OFF = re.compile(
+    r"^[^\S\n]*(?:(?:(?:kind|best|warm)\s+)?regards|thanks|thank you|sincerely|yours faithfully)[,.!]?[\t ]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_QUOTED_MAIL = re.compile(
+    r"^[^\S\n]*(?:On [^\n]+ wrote\s*:|From:|>|(?:-+\s*)?Original Message|Begin forwarded message:)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_BLOCKQUOTE = re.compile(r"<blockquote\b", re.IGNORECASE)
 
 
 def _mail_parts(message):
@@ -48,6 +59,63 @@ def _mail_parts(message):
             continue
         if part.is_multipart():
             pending.extend(reversed(part.get_payload()))
+
+
+def _outer_signature_image(message: EmailMessage, html_body: EmailMessage | None) -> EmailMessage | None:
+    """Find the unreferenced inline image between the outer sign-off and the quoted mail."""
+    from_headers = message.get_all("From", [])
+    if (html_body is None or message.defects or len(from_headers) != 1
+            or from_headers[0].defects or len(from_headers[0].addresses) != 1):
+        return None
+    address = from_headers[0].addresses[0]
+    if not address.username or not address.domain:
+        return None
+    sender = address.addr_spec.casefold()
+
+    # Apple Mail puts the ordered HTML and media in a mixed alternative. A
+    # separate mixed attachment or an embedded email cannot own the outer body.
+    alternatives = message.iter_parts() if message.get_content_type() == "multipart/alternative" else (message,)
+    mixed = [part for part in alternatives
+             if part.get_content_type() == "multipart/mixed" and part.get_content_disposition() != "attachment"]
+    if len(mixed) != 1 or mixed[0].defects:
+        return None
+    parts = list(mixed[0].iter_parts())
+    if html_body not in parts:
+        return None
+
+    sign_offs = set()
+    for index, part in enumerate(parts):
+        if part.is_multipart():
+            return None
+        if (part.get_content_type() != "text/html" or part.get_content_disposition() == "attachment"
+                or part.get_filename()):
+            continue
+        try:
+            markup = part.get_content()
+        except (LookupError, ValueError):
+            return None
+        if part.defects:
+            return None
+        rendered = html_text(markup)
+        quote = _QUOTED_MAIL.search(rendered)
+        if quote or _BLOCKQUOTE.search(markup):
+            if not quote or quote.start() != 0 or index - 2 not in sign_offs:
+                return None
+            image = parts[index - 1]
+            suffix = (image.get_filename() or "." + image.get_content_subtype()).lower()
+            if (image.get_content_maintype() == "image" and suffix.endswith(_IMAGE_SUFFIXES)
+                    and image.get_content_disposition() == "inline" and image.get("Content-ID") is None):
+                return image
+            return None
+        sign_off = _SIGN_OFF.search(rendered)
+        if sign_off:
+            # A signature spans separate lines for the name, phone and mailbox.
+            # Parsing them together can make the mailbox part of a display name.
+            mailboxes = (mailbox.casefold() for line in rendered[sign_off.end():].splitlines() if "@" in line
+                         for _, mailbox in getaddresses([line]))
+            if sender in mailboxes:
+                sign_offs.add(index)
+    return None
 
 
 def _embedded_mime_bytes(part):
@@ -194,16 +262,17 @@ def process_email_content(
             body = body_part.get_content() if body_part is not None else ""
         if body_part is not None and body_part.get_content_type() == "text/html":
             body = html_text(body)
-        if source_metadata is not None:
-            html_part = message.get_body(preferencelist=("html",))
-            if html_part is not None:
-                source_metadata.update(_html_source_metadata(header, html_part.get_content()))
+        html_part = message.get_body(preferencelist=("html",))
+        if source_metadata is not None and html_part is not None:
+            source_metadata.update(_html_source_metadata(header, html_part.get_content()))
 
         attachments = []
         inline_images = []
         mime_defects = {type(defect).__name__ for defect in message.defects}
         attached_message_count = 0
-        for part in _mail_parts(message):
+        mime_parts = list(_mail_parts(message))
+        signature_image = _outer_signature_image(message, html_part)
+        for part in mime_parts:
             mime_defects.update(type(defect).__name__ for defect in part.defects)
             attachment_filename = part.get_filename()
             if part.get_content_type() == "message/rfc822":
@@ -228,9 +297,11 @@ def process_email_content(
                     }
                 )
             else:
-                attachments.append(
-                    {"filename": attachment_filename, "content": content}
-                )
+                attachment = {"filename": attachment_filename, "content": content}
+                if part is signature_image and not part.defects:
+                    # Keep its original attachment index for stored citations.
+                    attachment["outerSignatureImage"] = True
+                attachments.append(attachment)
         if mime_defects and source_metadata is not None:
             source_metadata["emailMimeDefects"] = sorted(mime_defects)
     return clean_source_text(header), clean_source_text(body), attachments, inline_images
@@ -255,13 +326,13 @@ def format_email_date(raw_date: Union[str, datetime]) -> str:
 
 
 def is_inline_image(part: Any, filename: str) -> bool:
-    return filename.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".bmp")) and bool(
+    return filename.lower().endswith(_IMAGE_SUFFIXES) and bool(
         part.get("Content-ID")
     )
 
 
 def is_inline_attachment(attachment: Any, message: Any, filename: str) -> bool:
-    return filename.lower().endswith((".jpg", ".jpeg", ".png", ".gif", ".bmp")) and (
+    return filename.lower().endswith(_IMAGE_SUFFIXES) and (
         (hasattr(attachment, "cid") and attachment.cid)
         or (
             hasattr(message, "htmlBody")
@@ -447,6 +518,8 @@ def _email_records(email_text, attachments_data, *, extractor, inline_images, so
         content_id = attachments[index].get("content_id")
         if content_id:
             first["contentId"] = str(content_id).strip("<>")
+        if not attached and attachments[index].get("outerSignatureImage") is True:
+            first["outerSignatureImage"] = True
         if index in jobs:
             try:
                 for entry in results[index]:
