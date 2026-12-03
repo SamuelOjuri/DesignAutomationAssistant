@@ -39,7 +39,9 @@ translations publish **Review required** details beside the affected field, incl
 the raw product or competing values and roof scopes. These fields keep null CAD
 values in `translation_json.values`; their PDF text is stored in
 `translation_json.fieldReviews`. Unverified evidence, incomplete source reads and
-invalid model responses still retain the last successful PDF and retry.
+invalid model responses still retain the last successful PDF and retry. The only
+exception is a never-published item's final automatic attempt, which withholds
+unverified evidence for review instead of failing (see *Final-attempt withholding*).
 **Incoming Information** defaults to blank and permits reviewer input. Bauder Roof Num
 is optional and extracted only when explicitly stated in email content.
 
@@ -845,6 +847,20 @@ drawing`). An unevidenced `TaperedPlus` issuer claim, a value absent from its
 excerpt, or a non-reference value is still rejected. This resolved item
 `3319900903` (job `e30fd92c`) offline.
 
+A two-letter reference typed with `-` in place of the `_` before its version
+(`TP18245-26.10 – B` for `TP18245_26.10 - B`) follows the same Monday CRM
+confirmation path instead of being rejected as not TaperedPlus-issued. The shared
+parser still never accepts that form, so the candidate is marked
+`crmConfirmation: required` and resolves with the non-blocking unconfirmed-reference
+issue. Its resolved value uses the canonical `_` form (provenance keeps the literal),
+so an exact CRM drawing match confirms it automatically; otherwise the reviewer
+selects the drawing. Both spellings count as one value, not a conflict. A `TP` prefix
+supports its own TaperedPlus issuer claim; another prefix with an unevidenced
+TaperedPlus claim, a value absent from its excerpt, or a reference without a dotted
+version is still rejected. Item `3406443915` (job `b604bbec`) failed all three
+attempts on this spelling; a read-only replay of its stored payload now resolves
+with no blocking issues. This changes the verifier only; `output-v22` is unchanged.
+
 Target U Value and Target Min U Value ignore spacing between the number and its
 `W/…` unit (`0.15 W/m²K` = `0.15W/m²K`) when verifying a value against its excerpt
 and comparing candidates, so both forms do not create a value conflict. The
@@ -975,6 +991,27 @@ recovery on `Bauder Contract Number` because initial extraction cited `Contract 
 B3=B252582` with `issuer=null`, which `merge_recovery` refused to merge. Both
 changes affect extraction repair/recovery only, so `output-v22` and already
 published PDFs are unchanged.
+
+**Final-attempt withholding.** Unverified evidence still fails an attempt and
+retries; six of seven such failures on 1–2 December cleared on retry. On the final
+automatic attempt of an item with no published AI Data (`latest_published_input_revision`
+is null; attempts are counted at claim), the design worker now withholds instead of
+failing the item. Each unresolved field's unverified candidates are removed and its
+scalar cleared, so the value is never published; a populated scalar without any
+citation is withheld the same way. Unverified request notes are removed likewise.
+Both are kept in the extraction as `specificationWithheldEvidence` and
+`specificationWithheldRequestNotes`. Resolution reports the field with the reviewable
+issue `Unverified evidence was withheld after automatic retries; confirm this field`
+(its candidates appear in provenance with status `withheld`), which makes the
+specification review required. Each source with withheld notes gets a
+`request_note_withheld` source issue that must be acknowledged before approval and
+is listed in the PDF. AI Data shows the field as `Not provided` with source `Review
+required - unverified evidence withheld`, and the worker logs
+`analysis_evidence_withheld` with field labels and a note count only. Re-analyses of
+published items keep failing for retry, retaining their last published outputs;
+invalid model responses, incomplete source reads and other failures are unchanged.
+Deploy the matching API, design worker and specification publisher; no migration,
+pipeline revision or environment-variable change is needed.
 
 The following prefix-only policy describes the earlier `output-v17` release; it
 is superseded by the generalized Phase 3 parser described above.

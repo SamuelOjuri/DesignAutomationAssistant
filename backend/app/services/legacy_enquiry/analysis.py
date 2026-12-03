@@ -31,7 +31,7 @@ from .source_documents import (
 from .source_analysis_failures import SourceAnalysisReviewRequired
 from .source_context import bounded_source_contexts, source_context_review
 from ..specification_semantics import (
-    COMPLETE_SOURCE_STATUSES, MISSING_CLIENT_EMAIL_REVIEW_STATUS, SpecificationEvidence, missing,
+    COMPLETE_SOURCE_STATUSES, MISSING_CLIENT_EMAIL_REVIEW_STATUS, SpecificationEvidence, canonical_label, missing,
 )
 from ..source_progress import SourceProgress
 from ..specification_request_context import (
@@ -41,6 +41,7 @@ from ..source_text import require_json_safe_text
 from ..specification_intent import build_request_intent, reason_for_change
 
 logger = logging.getLogger(__name__)
+WITHHELD_EVIDENCE_SOURCE = "Review required - unverified evidence withheld"
 
 
 class LegacyAnalysisClient(AttachmentTextExtractor, Protocol):
@@ -70,6 +71,8 @@ class LegacyAnalysisResult:
     source_manifest: tuple[dict, ...] = ()
     specification_request_notes: tuple[dict, ...] = ()
     specification_evidence_repairs: tuple[dict, ...] = ()
+    specification_withheld_evidence: tuple[dict, ...] = ()
+    specification_withheld_request_notes: tuple[dict, ...] = ()
     specification_request_intent: dict = field(default_factory=dict)
     stage_timings: dict[str, float] = field(default_factory=dict)
 
@@ -248,14 +251,22 @@ def analyze_downloaded_email_assets(
                                  else client.extract_design_parameters(all_text))
     stage_timings["extracting_fields_seconds"] = round(time.monotonic() - extracting_started, 3)
     dated_requests = [entry for entry in parsed_assets if entry[0]]
+
+    def drop_withheld(fields):
+        # Header-derived or policy-cleared fields no longer rest on the withheld claim.
+        structured_parameters._withheld_evidence = [
+            entry for entry in structured_parameters._withheld_evidence if entry["field"] not in fields]
+
     if client_request:
         from ..performance_specification_evidence import resolve_email_evidence
         from ..specification_recovery import extraction_payload
         # The same context governs model validation, persisted raw fields and CAD.
         if structured_parameters.specification_evidence:
             resolved, _, _ = resolve_email_evidence(extraction_payload(structured_parameters, manifest))
-            structured_parameters.company = resolved["Company"]
-            structured_parameters.contact = resolved["Contact"]
+            withheld = {entry["field"] for entry in structured_parameters._withheld_evidence}
+            structured_parameters.company = None if "Company" in withheld else resolved["Company"]
+            structured_parameters.contact = None if "Contact" in withheld else resolved["Contact"]
+        drop_withheld({"Date Received"})
         request_date = datetime.fromisoformat(client_request["sentAt"]).astimezone(
             ZoneInfo("Europe/London"))
         structured_parameters.date_received = request_date.strftime("%d %b %Y")
@@ -273,6 +284,7 @@ def analyze_downloaded_email_assets(
         latest = max(dated_requests, key=lambda entry: (entry[0], int(entry[1])))
         timestamp, asset_id, _, header, _, _, _, _ = latest
         request_date = parsedate_to_datetime(next(line[6:] for line in header.splitlines() if line.startswith("Date: ")))
+        drop_withheld({"Date Received"})
         structured_parameters.date_received = request_date.strftime("%d %b %Y")
         structured_parameters.hour_received = request_date.strftime("%H:%M")
         structured_parameters.specification_evidence = [
@@ -290,6 +302,7 @@ def analyze_downloaded_email_assets(
         structured_parameters.company = structured_parameters.contact = None
         structured_parameters.specification_evidence = [
             e for e in structured_parameters.specification_evidence if e.field not in {"Company", "Contact", "Date Received"}]
+        drop_withheld({"Company", "Contact", "Date Received"})
     parameters = extract_parameters(
         all_text,
         extracted_parameters=structured_parameters,
@@ -319,6 +332,10 @@ def analyze_downloaded_email_assets(
     stage_timings["analysis_seconds"] = round(time.monotonic() - started, 3)
     logger.info("analysis_stage_timings %s", stage_timings)
     sources = {parameter: "Provided Files" if files_only else "Email Content" for parameter in parameters}
+    withheld_fields = {entry["field"] for entry in structured_parameters._withheld_evidence}
+    for parameter in parameters:
+        if canonical_label(parameter) in withheld_fields:
+            sources[parameter] = WITHHELD_EVIDENCE_SOURCE
     intent = build_request_intent(manifest, structured_parameters.specification_request_intent)
     parameters["Reason for Change"] = reason_for_change(intent)
     sources["Reason for Change"] = "Reviewer classification required" if files_only else "AI recommendation from Email Context"
@@ -337,6 +354,8 @@ def analyze_downloaded_email_assets(
         specification_evidence=tuple(e.model_dump() for e in structured_parameters.specification_evidence),
         specification_request_notes=tuple(n.model_dump() for n in structured_parameters.specification_request_notes),
         specification_evidence_repairs=tuple(structured_parameters._evidence_repairs),
+        specification_withheld_evidence=tuple(structured_parameters._withheld_evidence),
+        specification_withheld_request_notes=tuple(structured_parameters._withheld_request_notes),
         specification_request_intent=intent.model_dump(mode="json"),
         specification_assessed_fields=tuple(structured_parameters.specification_assessed_fields),
         source_manifest=tuple(manifest),

@@ -971,6 +971,74 @@ def test_extraction_local_polls_reload_state_without_monday_reads(db_session, go
     assert poll_count == 120
 
 
+@pytest.mark.parametrize("max_attempts,published,withhold", [
+    (1, False, True),   # Final attempt and no AI Data published yet.
+    (3, False, False),  # Earlier attempts still fail unverified evidence for retry.
+    (1, True, False),   # A re-analysis keeps its last published AI Data instead.
+])
+def test_only_a_never_published_items_final_attempt_withholds_unverified_evidence(
+    db_session, golden, monkeypatch, max_attempts, published, withhold,
+):
+    golden_input, _ = golden
+    snapshot = _snapshot(golden_input)
+    _queue(db_session, snapshot)
+    db_session.query(DesignProcessingJob).one().max_attempts = max_attempts
+    if published:
+        item = db_session.query(DesignProcessingItem).one()
+        item.latest_published_input_revision = "earlier-revision"
+        item.latest_published_pipeline_version = settings.design_processing_pipeline_version
+    db_session.commit()
+    original_analysis = design_processing_pipeline.run_interruptible_analysis
+    requested = []
+
+    def analyze(downloaded_assets, *, withhold_unverified_evidence, **kwargs):
+        requested.append(withhold_unverified_evidence)
+        return original_analysis(downloaded_assets, **kwargs)
+
+    monkeypatch.setattr(design_processing_pipeline, "run_interruptible_analysis", analyze)
+    result = run_worker_once(
+        db_session, worker_id="withhold-worker", access_token="test-token",
+        gateway=FakeReadGateway(snapshot, golden_input),
+        analysis_client=FakeLegacyClient(golden_input), artifact_storage=MemoryArtifactStorage(),
+        downloader=FixtureDownloader(WORKSPACE_ROOT / golden_input["sourceEmail"]["path"]),
+        mode="shadow", claim_limit=1, recover_leases=False, heartbeat_interval_seconds=0,
+    )
+    assert result.analyzed == 1 and requested == [withhold]
+
+
+def test_withheld_claims_are_persisted_logged_and_labelled_in_ai_data(db_session, golden, caplog):
+    from backend.app.services.legacy_enquiry.analysis import WITHHELD_EVIDENCE_SOURCE
+
+    golden_input, _ = golden
+    snapshot = _snapshot(golden_input)
+    _queue(db_session, snapshot)
+    withheld = {"field": "Surveyor", "value": "Unverified surveyor",
+                "reason": "Raw value is absent from the supporting excerpt"}
+
+    class WithholdingClient(FakeLegacyClient):
+        def extract_design_parameters(self, context):
+            result = super().extract_design_parameters(context)
+            result.surveyor = None
+            result._withheld_evidence = [withheld]
+            return result
+
+    caplog.set_level(logging.WARNING, logger=design_processing_pipeline.__name__)
+    result = run_worker_once(
+        db_session, worker_id="withhold-worker", access_token="test-token",
+        gateway=FakeReadGateway(snapshot, golden_input),
+        analysis_client=WithholdingClient(golden_input), artifact_storage=MemoryArtifactStorage(),
+        downloader=FixtureDownloader(WORKSPACE_ROOT / golden_input["sourceEmail"]["path"]),
+        mode="shadow", claim_limit=1, recover_leases=False, heartbeat_interval_seconds=0,
+    )
+    extraction = db_session.query(DesignProcessingItem).one().extracted_parameters_json
+    assert result.analyzed == 1
+    assert extraction["specificationWithheldEvidence"] == [withheld]
+    assert extraction["parameters"]["Surveyor"] == "Not provided"
+    assert extraction["sources"]["Surveyor"] == WITHHELD_EVIDENCE_SOURCE
+    assert '"event":"analysis_evidence_withheld"' in caplog.text and '"fields":["Surveyor"]' in caplog.text
+    assert "Unverified surveyor" not in caplog.text
+
+
 @pytest.mark.parametrize("change, reason", [
     ("cancel", "lease_lost"),
     ("lease", "lease_lost"),

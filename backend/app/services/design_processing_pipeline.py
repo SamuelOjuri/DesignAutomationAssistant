@@ -180,6 +180,8 @@ def _extraction_payload(
         "specificationEvidence": list(result.specification_evidence),
         "specificationRequestNotes": list(result.specification_request_notes),
         "specificationEvidenceRepairs": list(result.specification_evidence_repairs),
+        "specificationWithheldEvidence": list(result.specification_withheld_evidence),
+        "specificationWithheldRequestNotes": list(result.specification_withheld_request_notes),
         "specificationAssessedFields": list(result.specification_assessed_fields),
         "sourceManifest": list(result.source_manifest),
         "requestContext": request_context_summary(select_client_request(result.source_manifest)),
@@ -321,6 +323,10 @@ def run_analysis_pipeline(
     )
     extraction = item.extracted_parameters_json
     if not _has_identity(extraction, identity):
+        # Attempts are counted at claim. On a never-published item's final attempt,
+        # unverified claims are withheld for review instead of failing the item.
+        withhold_unverified = (item.latest_published_input_revision is None
+                               and job.attempt_count >= job.max_attempts)
         db.commit()
         downloaded_assets = download_design_email_assets(
             (*snapshot.email_assets, *snapshot.supplementary_assets),
@@ -341,6 +347,7 @@ def run_analysis_pipeline(
                 source_scope=f"monday-board:{snapshot.board_id}",
                 on_progress=lambda progress: persist_analysis_progress(
                     db, job_id, worker_id=worker_id, progress=progress),
+                withhold_unverified_evidence=withhold_unverified,
             )
         finally:
             _remove_downloaded_files(downloaded_assets)
@@ -351,6 +358,18 @@ def run_analysis_pipeline(
             worker_id=worker_id,
             execution_policy=execution_policy,
         )
+        if extraction_result.specification_withheld_evidence or extraction_result.specification_withheld_request_notes:
+            log_design_processing_event(
+                logger,
+                "analysis_evidence_withheld",
+                level=logging.WARNING,
+                board_id=item.board_id,
+                item_id=item.item_id,
+                job_id=str(job.id),
+                attempt_count=job.attempt_count,
+                fields=sorted({entry["field"] for entry in extraction_result.specification_withheld_evidence}),
+                request_notes=len(extraction_result.specification_withheld_request_notes),
+            )
         item.extracted_parameters_json = _extraction_payload(
             extraction_result,
             identity,

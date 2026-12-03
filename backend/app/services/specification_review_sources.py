@@ -35,6 +35,27 @@ from .specification_review_contract import (
 from .specification_semantics import tp_reference_revision
 from .specification_policy import SPECIFICATION_SCOPE_POLICY_VERSION, specification_scope_exclusion
 
+WITHHELD_REQUEST_NOTE_CODE = "request_note_withheld"
+
+
+def _withheld_note_issues(extraction):
+    """One source issue per source whose unverified request notes were withheld.
+
+    A withheld constraint is never published as a note, but its source must be
+    checked and acknowledged before approval.
+    """
+    filenames = {source["sourceId"]: source.get("filename") for source in extraction["sourceManifest"]}
+    by_source = {}
+    for note in extraction.get("specificationWithheldRequestNotes") or []:
+        by_source.setdefault(str(note.get("source_id") or "unknown source"), []).append(note)
+    issues = []
+    for source_id, notes in sorted(by_source.items()):
+        excerpts = "; ".join('"' + " ".join(str(note.get("snippet") or "").split())[:200] + '"' for note in notes)
+        issues.append(SourceIssue(source_id=source_id, code=WITHHELD_REQUEST_NOTE_CODE, detail=(
+            f"{filenames.get(source_id) or source_id}: {len(notes)} request note(s) could not be verified "
+            f"and were withheld after automatic retries; check this source for: {excerpts}")))
+    return issues
+
 
 def _citations(provenance):
     candidates = provenance.get("candidates", [])
@@ -239,6 +260,7 @@ def resolve_review_sources(gateway, item, previous=None, *, review_state=None, p
         if (review := source_review_detail(source)) is not None:
             code, detail = review
             source_issues.append(SourceIssue(source_id=source["sourceId"], code=code, detail=detail))
+    source_issues.extend(_withheld_note_issues(extraction))
 
     def record_error(label, detail, source_item=None, column_id=None):
         crm_errors.setdefault(label, detail)

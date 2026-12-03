@@ -22,6 +22,7 @@ from .specification_request_context import (
     technical_evidence_context,
 )
 from .specification_image_text import literal_source_texts
+from .specification_references import separator_variant_reference
 
 FIELD_NAMES = tuple(FIELD_DEFINITIONS)
 
@@ -33,6 +34,9 @@ PAGE_SIZE_UNCERTAIN = "Ambiguous title-block paper size requires confirmation"
 # Extraction cannot read Monday CRM. The publisher confirms such a literal D.S/bare
 # reference against a CRM drawing or replaces this with a review-required issue.
 UNCONFIRMED_REFERENCE = "Drawing Reference requires Monday CRM confirmation as a TaperedPlus drawing"
+# A first analysis's final automatic attempt withholds unverified claims rather
+# than failing the item. They are never published; a reviewer confirms the field.
+WITHHELD_EVIDENCE = "Unverified evidence was withheld after automatic retries; confirm this field"
 
 
 def _parse_message_date(value):
@@ -83,6 +87,8 @@ def _reference_normal(value):
 
 def _comparable_value(field, value):
     """Presentation-only differences per field; numbers, words and order are unchanged."""
+    if field == "Drawing Reference":
+        return normalize_reference_dashes(separator_variant_reference(value) or value)
     if field in REFERENCE_FIELDS:
         return normalize_reference_dashes(value)
     if field in U_VALUE_FIELDS:
@@ -433,15 +439,19 @@ def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_reference
         unconfirmed_reference = False
         if label == "Drawing Reference" and not tp_reference_revision(evidence["value"]):
             # Unprefixed references require an explicit verified TP issuer claim
-            # or, for a literal D.S/bare reference, Monday CRM confirmation.
-            tp_issued = evidence["issuer"] == "TaperedPlus" and re.search(
-                r"Tapered\s*Plus", evidence["snippet"], re.IGNORECASE)
-            if (not tp_reference_revision(evidence["value"], confirmed_crm=True)
+            # or, for a literal D.S/bare reference, Monday CRM confirmation. A
+            # two-letter reference typed with '-' before its version always needs
+            # Monday CRM; a TP prefix supports its own TaperedPlus issuer claim.
+            variant = separator_variant_reference(evidence["value"]) is not None
+            tp_issued = evidence["issuer"] == "TaperedPlus" and (
+                re.search(r"Tapered\s*Plus", evidence["snippet"], re.IGNORECASE)
+                or (variant and re.match(r"TP\s*\d", evidence["value"], re.IGNORECASE)))
+            if ((not variant and not tp_reference_revision(evidence["value"], confirmed_crm=True))
                     or (evidence["issuer"] == "TaperedPlus" and not tp_issued)):
                 reject("Drawing Reference is not verified as TaperedPlus-issued")
                 continue
             # Another issuer cannot confirm the reference, so its quotation is moot.
-            unconfirmed_reference = not tp_issued
+            unconfirmed_reference = variant or not tp_issued
         if (label == "Drawing Reference" and evidence["issuer"] and not unconfirmed_reference
                 and not _contains_excerpt(evidence["issuer"], evidence["snippet"])
                 and not (evidence["issuer"] == "TaperedPlus" and (
@@ -533,6 +543,15 @@ def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_reference
                 failure["status"] = "unverified"
                 issues[label] = failure["reason"]
 
+    # Withheld claims stay visible to reviewers but never become candidates.
+    withheld = set()
+    for value in extraction.get("specificationWithheldEvidence") or []:
+        label = value.get("field") if isinstance(value, dict) else None
+        if label in FIELD_NAMES and label != "Incoming Information":
+            rejected[label].append({**value, "status": "withheld"})
+            issues[label] = WITHHELD_EVIDENCE
+            withheld.add(label)
+
     raw, provenance = {}, {}
     extracted = extraction.get("performanceParameters") or {}
     selected_scopes = {_scope_key(scope) for scope in scopes if scope}
@@ -593,9 +612,10 @@ def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_reference
         scalar = extracted.get(label, extracted.get(label.replace("U Value", "U-Value")))
         if selected is None and not missing(scalar):
             issues.setdefault(label, "Populated extraction has no verified applicable evidence")
-        # Resolved references use the standard '-' for CAD export and CRM matching;
-        # the selected evidence below keeps its literal value and excerpt.
-        raw[label] = (None if not selected else normalize_reference_dashes(selected["value"])
+        # Resolved references use the standard '-' (and '_' for a typed separator
+        # variant) for CAD export and CRM matching; the selected evidence below
+        # keeps its literal value and excerpt.
+        raw[label] = (None if not selected else _comparable_value(label, selected["value"])
                       if label in REFERENCE_FIELDS else selected["value"])
         provenance[label] = {
             "source": "Email/Attachment", "status": "conflict" if label in issues else "provided" if selected else "missing",
@@ -604,6 +624,8 @@ def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_reference
             **({"excludedCandidates": excluded[label]} if excluded[label] else {}),
             "rationale": "Most recent applicable request within the confirmed scope; common values may span roofs",
         }
+    for label in withheld:
+        issues[label] = WITHHELD_EVIDENCE
     return raw, provenance, issues
 
 

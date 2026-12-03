@@ -191,6 +191,9 @@ class DesignParameterExtraction(BaseModel):
         description="Cited AI request-type recommendation, distinct from human classification and project similarity. Use uncertain when current client intent is incomplete or conflicting.",
     )
     _evidence_repairs: list[dict] = PrivateAttr(default_factory=list)
+    # Unverified claims withheld for review on a first analysis's final attempt.
+    _withheld_evidence: list[dict] = PrivateAttr(default_factory=list)
+    _withheld_request_notes: list[dict] = PrivateAttr(default_factory=list)
 
     def as_canonical_parameters(self) -> dict[str, str | None]:
         return {

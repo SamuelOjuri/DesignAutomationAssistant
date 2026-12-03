@@ -121,8 +121,11 @@ def run_interruptible_analysis(
     remote_validation_seconds: float = 60.0,
     source_scope: str | None = None,
     on_progress=None,
+    withhold_unverified_evidence: bool = False,
 ):
     check_current()
+    if withhold_unverified_evidence and isinstance(client, LegacyGeminiClient):
+        client = replace(client, withhold_unverified_evidence=True)
     # Injected clients support deterministic in-process tests and offline tools.
     # The production client runs with its entire attachment-thread tree in a
     # disposable process, allowing cancellation even inside a blocking SDK call.

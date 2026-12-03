@@ -20,6 +20,10 @@ _DRAWING = re.compile(
     r"(?P<prefix>[A-Z]{2}\s*|D\.S\s*-\s*)?(?P<project>\d+)\s*_\s*"
     r"(?P<version>" + _VERSION + r")(?:\s*-\s*(?P<revision>[A-Z]+))?", re.IGNORECASE,
 )
+_SEPARATOR_VARIANT = re.compile(
+    r"(?P<prefix>[A-Z]{2})\s*(?P<project>\d+)\s*-\s*"
+    r"(?P<version>" + _VERSION + r")(?:\s*-\s*(?P<revision>[A-Z]+))?", re.IGNORECASE,
+)
 _PROJECT = re.compile(r"(?P<prefix>[A-Z]{2})\s*(?P<project>\d+)", re.IGNORECASE)
 _AMBIGUOUS_SPACED_PREFIXES = frozenset({
     "am", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is",
@@ -126,6 +130,21 @@ def parse_drawing_reference(value: str | None, *, confirmed_legacy: bool = False
         match["revision"].upper() if match["revision"] else None,
         normalized.split("_", 1)[1].strip(),
     )
+
+
+def separator_variant_reference(value: str | None) -> str | None:
+    """Underscore form of a two-letter reference typed with '-' before its version.
+
+    Item 3406443915 (job b604bbec) cited 'TP18245-26.10 – B' for TP18245_26.10 - B.
+    The parser itself never accepts this form: structure alone cannot confirm it,
+    so callers must confirm the returned identity against Monday CRM.
+    """
+    literal = normalize_reference_dashes(str(value or "").strip())
+    match = _SEPARATOR_VARIANT.fullmatch(literal)
+    if not match:
+        return None
+    canonical = literal[:match.end("project")] + "_" + literal[match.start("version"):]
+    return canonical if parse_drawing_reference(canonical) else None
 
 
 def find_references(text: str, *, include_legacy: bool = False) -> list[ReferenceMatch]:

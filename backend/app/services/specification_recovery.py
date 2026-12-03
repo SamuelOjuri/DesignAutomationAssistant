@@ -32,6 +32,8 @@ def extraction_payload(result, manifest):
         "specificationAssessedFields": result.specification_assessed_fields,
         "specificationEvidence": [e.model_dump() for e in result.specification_evidence],
         "specificationRequestNotes": [n.model_dump() for n in result.specification_request_notes],
+        "specificationWithheldEvidence": list(result._withheld_evidence),
+        "specificationWithheldRequestNotes": list(result._withheld_request_notes),
         "performanceParameters": {**{canonical_label(k): v for k, v in result.as_canonical_parameters().items()},
                                   "Bauder Roof Num": result.bauder_roof_num},
         "sourceManifest": manifest,

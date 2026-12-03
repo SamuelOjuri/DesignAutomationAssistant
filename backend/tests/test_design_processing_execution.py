@@ -71,6 +71,15 @@ def test_long_extraction_uses_local_polls_and_bounded_remote_reads(simulated_ext
     assert simulated_extraction.closed
 
 
+@pytest.mark.parametrize("withhold", [False, True])
+def test_withhold_flag_reaches_the_child_process_client(monkeypatch, withhold):
+    clients = []
+    monkeypatch.setattr(execution, "_run_in_process", lambda target, args, **kwargs: clients.append(args[1]))
+    execution.run_interruptible_analysis((), client=execution.LegacyGeminiClient("offline"),
+                                         check_current=lambda: None, withhold_unverified_evidence=withhold)
+    assert clients[0].withhold_unverified_evidence is withhold
+
+
 def test_local_cancellation_terminates_child_before_next_remote_read(simulated_extraction):
     remote_checks = []
 

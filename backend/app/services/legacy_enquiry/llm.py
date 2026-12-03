@@ -68,11 +68,58 @@ def _parameter_evidence_failure(result, manifest, message):
     })
 
 
-def _validate_parameter_extraction(result, source_manifest):
+def _scalar_attr(label):
+    return label.lower().replace("-", "_").replace(" ", "_")
+
+
+def _withhold(result, label, entries):
+    """Clear a field's scalar and retain its withheld claims for reviewer confirmation."""
+    attr = _scalar_attr(label)
+    if attr in type(result).model_fields:
+        setattr(result, attr, None)
+    result._withheld_evidence = [*result._withheld_evidence, *entries]
+
+
+def _unresolved_fields(provenance, diagnostics):
     from ..performance_specification_evidence import (
         PAGE_SIZE_CONFLICT, PAGE_SIZE_UNCERTAIN, UNCONFIRMED_REFERENCE,
-        UNDATED_SCOPE_CONFLICT, VALUE_CONFLICT, resolve_request_notes,
+        UNDATED_SCOPE_CONFLICT, VALUE_CONFLICT, WITHHELD_EVIDENCE,
     )
+    return {label: reason for label, reason in diagnostics.items()
+            if (reason not in {VALUE_CONFLICT, UNDATED_SCOPE_CONFLICT, PAGE_SIZE_CONFLICT, PAGE_SIZE_UNCERTAIN,
+                               UNCONFIRMED_REFERENCE, WITHHELD_EVIDENCE}
+                and not (label in {"Date Received", "Revision"}
+                         and reason == "Populated extraction has no verified applicable evidence"))
+            or any(e["status"] == "unverified" for e in provenance[label].get("rejectedCandidates", []))}
+
+
+def _withhold_unverified_fields(result, provenance, unresolved):
+    """Remove each unresolved field's unverified claims; never publish them."""
+    for label, reason in unresolved.items():
+        failures = [{key: value for key, value in e.items() if key != "status"}
+                    for e in provenance[label].get("rejectedCandidates", []) if e["status"] == "unverified"]
+        claims = {(e["value"], e["source_id"], e["snippet"], e["role"], e["issuer"], e["scope"]) for e in failures}
+        result.specification_evidence = [
+            e for e in result.specification_evidence
+            if e.field != label or (e.value, e.source_id, e.snippet, e.role, e.issuer, e.scope) not in claims]
+        _withhold(result, label, failures or [
+            {"field": label, "value": getattr(result, _scalar_attr(label), None), "reason": reason}])
+
+
+def _withhold_unverified_notes(result, source_manifest):
+    from ..performance_specification_evidence import request_note_diagnostics
+    from ..specification_recovery import extraction_payload
+
+    reasons = request_note_diagnostics(extraction_payload(result, source_manifest))
+    notes = result.specification_request_notes
+    result._withheld_request_notes = [*result._withheld_request_notes,
+        *({**note.model_dump(), "reason": reasons[index]} for index, note in enumerate(notes) if index in reasons)]
+    result.specification_request_notes = [note for index, note in enumerate(notes) if index not in reasons]
+
+
+def _validate_parameter_extraction(result, source_manifest, *, withhold_unverified=False):
+    """Fail unverified evidence for retry, or withhold it on a first analysis's last attempt."""
+    from ..performance_specification_evidence import resolve_request_notes
     from ..specification_recovery import evidence_diagnostics, extraction_payload
 
     def evidence_failure(message):
@@ -80,12 +127,11 @@ def _validate_parameter_extraction(result, source_manifest):
 
     if source_manifest is not None:
         provenance, diagnostics = evidence_diagnostics(result, source_manifest)
-        unresolved = {label: reason for label, reason in diagnostics.items()
-                      if (reason not in {VALUE_CONFLICT, UNDATED_SCOPE_CONFLICT, PAGE_SIZE_CONFLICT, PAGE_SIZE_UNCERTAIN,
-                                         UNCONFIRMED_REFERENCE}
-                          and not (label in {"Date Received", "Revision"}
-                                   and reason == "Populated extraction has no verified applicable evidence"))
-                      or any(e["status"] == "unverified" for e in provenance[label].get("rejectedCandidates", []))}
+        unresolved = _unresolved_fields(provenance, diagnostics)
+        if unresolved and withhold_unverified:
+            _withhold_unverified_fields(result, provenance, unresolved)
+            provenance, diagnostics = evidence_diagnostics(result, source_manifest)
+            unresolved = _unresolved_fields(provenance, diagnostics)
         if unresolved:
             # Valid scoped conflicts remain reviewable. The logs include enum
             # counts without values or source excerpts.
@@ -105,7 +151,18 @@ def _validate_parameter_extraction(result, source_manifest):
             raise evidence_failure("Invalid request notes: " + json.dumps(
                 exc.errors(include_input=False, include_context=False, include_url=False))) from None
         except ValueError as exc:
-            raise evidence_failure(str(exc)) from None
+            if not withhold_unverified:
+                raise evidence_failure(str(exc)) from None
+            _withhold_unverified_notes(result, source_manifest)
+            try:
+                resolve_request_notes(extraction_payload(result, source_manifest))
+            except ValueError as exc:
+                raise evidence_failure(str(exc)) from None
+        # A batch merge can repopulate a withheld field from another batch's
+        # unverified scalar; a withheld field never publishes a value.
+        for entry in result._withheld_evidence:
+            if (attr := _scalar_attr(entry["field"])) in type(result).model_fields:
+                setattr(result, attr, None)
     # Individually bounded responses must also satisfy the merged array limits.
     try:
         DesignParameterExtraction.model_validate(result.model_dump())
@@ -129,6 +186,8 @@ class LegacyGeminiClient:
     generate_content: GenerateContent = _default_generate_content
     pdf_native_text_enabled: bool = True
     transcription_cache_scope: str | None = None
+    # Set only for a never-published item's final automatic attempt.
+    withhold_unverified_evidence: bool = False
 
     def __post_init__(self) -> None:
         if not self.model.strip():
@@ -180,6 +239,8 @@ class LegacyGeminiClient:
         result.specification_assessed_fields = sorted(set.intersection(
             *(set(batch.specification_assessed_fields) for batch in batches)))
         result._evidence_repairs = [repair for batch in batches for repair in batch._evidence_repairs]
+        result._withheld_evidence = list({json.dumps(entry, sort_keys=True): entry
+            for batch in batches for entry in batch._withheld_evidence}.values())
         verified, _, _ = resolve_email_evidence(extraction_payload(result, source_manifest))
         verified_scalars = {}
         for label in (*result.as_canonical_parameters(), "Bauder Roof Num"):
@@ -199,11 +260,14 @@ class LegacyGeminiClient:
         result.specification_request_intent = None
         if len({proposal.recommended_type for proposal in current}) == 1:
             result.specification_request_intent = max(current, key=lambda proposal: len(proposal.evidence))
-        _validate_parameter_extraction(result, source_manifest)
+        _validate_parameter_extraction(result, source_manifest,
+                                       withhold_unverified=self.withhold_unverified_evidence)
         # Verified evidence decides the cross-batch scalar. Reviewable conflicts
         # leave the scalar blank and retain their competing source citations.
+        withheld = {_scalar_attr(entry["field"]) for entry in result._withheld_evidence}
         for attr, value in verified_scalars.items():
-            setattr(result, attr, value)
+            if attr not in withheld:
+                setattr(result, attr, value)
         return result
 
     def extract_design_parameters(self, context: str, *, source_manifest=None, _partial=False) -> DesignParameterExtraction:
@@ -376,7 +440,11 @@ class LegacyGeminiClient:
                     raise evidence_failure("Invalid merged evidence: " + json.dumps(
                         exc.errors(include_input=False, include_context=False, include_url=False))) from None
                 except ValueError as exc:
-                    raise evidence_failure(str(exc)) from None
+                    # merge_recovery's last step rechecks the merged notes; validation
+                    # below withholds unverified notes on a final first-analysis attempt.
+                    if not (self.withhold_unverified_evidence and request_note_diagnostics(
+                            extraction_payload(result, source_manifest))):
+                        raise evidence_failure(str(exc)) from None
             else:
                 unique = {e.model_dump_json(): e for e in (*result.specification_evidence, *recovery.specification_evidence)}
                 result.specification_evidence = list(unique.values())
@@ -388,9 +456,13 @@ class LegacyGeminiClient:
         fields = {canonical_label(key): value for key, value in result.as_canonical_parameters().items()}
         fields["Bauder Roof Num"] = result.bauder_roof_num
         unverified = {label for label in required - {"Revision", "Date Received"} if not missing(fields.get(label))} - {e.field for e in result.specification_evidence}
-        if unverified:
+        if unverified and not (self.withhold_unverified_evidence and source_manifest is not None):
             raise ValueError("Specification extraction omitted supporting evidence for: " + ", ".join(sorted(unverified)))
-        return result if _partial else _validate_parameter_extraction(result, source_manifest)
+        for label in sorted(unverified):
+            _withhold(result, label, [{"field": label, "value": fields[label],
+                                       "reason": "Populated extraction omitted supporting evidence"}])
+        return result if _partial else _validate_parameter_extraction(
+            result, source_manifest, withhold_unverified=self.withhold_unverified_evidence)
 
     def query_llm(self, context: str, query: str) -> str:
         prompt = (

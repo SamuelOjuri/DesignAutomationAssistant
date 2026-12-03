@@ -7,13 +7,15 @@ import pytest
 from backend.app.services.legacy_enquiry.llm import LegacyGeminiClient
 from backend.app.services.legacy_enquiry.parameter_extraction import extract_parameters
 from backend.app.services.performance_specification_evidence import (
-    UNCONFIRMED_REFERENCE, VALUE_CONFLICT, resolve_baseline_drawing_identity,
+    UNCONFIRMED_REFERENCE, VALUE_CONFLICT, WITHHELD_EVIDENCE, resolve_baseline_drawing_identity,
     resolve_email_evidence, resolve_request_notes,
 )
 from backend.app.services.specification_recovery import (
     extraction_payload, repair_literal_scale_citations, repair_literal_u_value_citations,
     repair_note_list_formatting, repair_spreadsheet_cell_citations, repair_template_markers,
 )
+from backend.app.services.specification_references import recommend_drawing_candidates
+from backend.app.services.specification_review_sources import WITHHELD_REQUEST_NOTE_CODE, _withheld_note_issues
 from backend.app.services.specification_semantics import (
     SpecificationEvidence, drawing_reference_key, scale_ratio, tp_reference_revision,
 )
@@ -647,6 +649,112 @@ def test_unconfirmed_ds_reference_does_not_fail_extraction():
     initial = parameters(drawing_reference=evidence["value"], specification_evidence=[evidence])
     result = extract_twice(initial, initial, manifest)
     assert resolve_email_evidence(extraction_payload(result, manifest))[2]["Drawing Reference"] == UNCONFIRMED_REFERENCE
+
+
+# Render job b604bbec (item 3406443915) failed all three attempts: the client
+# typed TP18245_26.10 - B with '-' in place of the '_' separator.
+HYPHEN_TP_TEXT = "Plot 10 - TP18245-26.10 \u2013 B will require perimeter gutter but not over habitable space"
+
+
+@pytest.mark.parametrize("issuer", ["TaperedPlus", None])
+def test_hyphen_separated_tp_reference_awaits_crm_confirmation(issuer):
+    data = extraction([source("asset:1:attachment:0", HYPHEN_TP_TEXT)],
+                      [candidate("Drawing Reference", "TP18245-26.10 \u2013 B", HYPHEN_TP_TEXT, issuer=issuer)])
+    raw, provenance, issues = resolve_email_evidence(data)
+    assert raw["Drawing Reference"] == "TP18245_26.10 - B"
+    assert issues["Drawing Reference"] == UNCONFIRMED_REFERENCE
+    selected = provenance["Drawing Reference"]["selected"]
+    assert selected["crmConfirmation"] == "required" and selected["value"] == "TP18245-26.10 \u2013 B"
+    assert "rejectedCandidates" not in provenance["Drawing Reference"]
+    # The canonical value confirms against the project's Monday drawing.
+    ranked = recommend_drawing_candidates(
+        [{"id": "11", "board": {"id": "22"}, "name": "TP18245_26.10 - B", "state": "active"}],
+        requested_reference=raw["Drawing Reference"], project_reference="TP18245")
+    assert ranked["status"] == "exact" and ranked["selectedItemId"] == "11"
+
+
+@pytest.mark.parametrize("value,text,issuer,reason", [
+    ("AB18245-26.10 - B", "Plot 10 - AB18245-26.10 - B", "TaperedPlus",
+     "Drawing Reference is not verified as TaperedPlus-issued"),
+    ("TP18245-26.11 - B", HYPHEN_TP_TEXT, None, "Raw value is absent from the supporting excerpt"),
+    ("TP18245-2610 - B", "Plot 10 - TP18245-2610 - B", None, "Drawing Reference is not verified as TaperedPlus-issued"),
+])
+def test_hyphen_separated_reference_still_rejects_unsupported_claims(value, text, issuer, reason):
+    data = extraction([source("asset:1:attachment:0", text)],
+                      [candidate("Drawing Reference", value, text, issuer=issuer)])
+    _, provenance, issues = resolve_email_evidence(data)
+    assert issues["Drawing Reference"] == reason
+    assert provenance["Drawing Reference"]["rejectedCandidates"][0]["status"] == "unverified"
+
+
+def test_hyphen_variant_and_title_block_reference_are_one_verified_value():
+    title_block = "DWG No: TP18245_26.10 - B"
+    data = extraction([source("asset:1:attachment:0", HYPHEN_TP_TEXT), source("asset:1:attachment:1", title_block)], [
+        candidate("Drawing Reference", "TP18245-26.10 \u2013 B", HYPHEN_TP_TEXT),
+        candidate("Drawing Reference", "TP18245_26.10 - B", title_block, source_id="asset:1:attachment:1"),
+    ])
+    raw, _, issues = resolve_email_evidence(data)
+    assert raw["Drawing Reference"] == "TP18245_26.10 - B" and "Drawing Reference" not in issues
+
+
+def extract_withholding(initial, recovered, manifest):
+    replies = iter([initial.model_dump(), recovered.model_dump()])
+    client = LegacyGeminiClient("offline", withhold_unverified_evidence=True,
+                                generate_content=lambda model, prompt, config: SimpleNamespace(parsed=next(replies)))
+    return client.extract_design_parameters_with_manifest("Synthetic source context", manifest)
+
+
+def test_final_first_analysis_attempt_withholds_unverified_field_for_review():
+    # Render job 3a51cb07's failure shape: the value is absent from its excerpt.
+    text = "Insulation: Foamglas"
+    claim = candidate("Tapered Insulation", "Foamglas T4+", text)
+    initial = parameters(tapered_insulation="Foamglas T4+", specification_evidence=[claim])
+    manifest = [source("asset:1:attachment:0", text)]
+    with pytest.raises(ValueError, match="Raw value is absent from the supporting excerpt"):
+        extract_twice(initial, initial, manifest)
+
+    result = extract_withholding(initial, initial, manifest)
+    assert result.tapered_insulation is None
+    assert not [e for e in result.specification_evidence if e.field == "Tapered Insulation"]
+    withheld, = result._withheld_evidence
+    assert (withheld["value"], withheld["reason"]) == ("Foamglas T4+", "Raw value is absent from the supporting excerpt")
+    raw, provenance, issues = resolve_email_evidence(extraction_payload(result, manifest))
+    assert raw["Tapered Insulation"] is None and issues["Tapered Insulation"] == WITHHELD_EVIDENCE
+    assert provenance["Tapered Insulation"]["rejectedCandidates"][0]["status"] == "withheld"
+
+
+def test_final_first_analysis_attempt_withholds_unverified_note_as_source_issue():
+    initial = parameters(specification_request_notes=[note("Maximum height 150 mm.")])
+    manifest = [source("asset:1:attachment:0", "No height specified")]
+    result = extract_withholding(initial, parameters(), manifest)
+    assert result.specification_request_notes == []
+    withheld, = result._withheld_request_notes
+    assert withheld["snippet"] == "Maximum height 150 mm."
+    assert withheld["reason"] == "Request note has an unverified source/excerpt"
+    payload = extraction_payload(result, manifest)
+    assert resolve_request_notes(payload) == []
+    issue, = _withheld_note_issues(payload)
+    assert (issue.source_id, issue.code) == ("asset:1:attachment:0", WITHHELD_REQUEST_NOTE_CODE)
+    assert "Maximum height 150 mm." in issue.detail
+
+
+def test_batched_final_attempt_never_refills_a_withheld_field():
+    # One batch withholds an uncited Membrane; another batch's uncited scalar
+    # must not refill it when the merged field reports the withheld issue.
+    text = "Membrane achieved: Beta"
+    first = parameters(membrane="Gamma")
+    second = parameters(membrane="Alpha", specification_evidence=[
+        candidate("Membrane", "Beta", text, role="achieved")])
+
+    def generate(model, prompt, config):
+        return SimpleNamespace(parsed=(first if "First batch" in str(prompt) else second).model_dump())
+
+    client = LegacyGeminiClient("offline", withhold_unverified_evidence=True, generate_content=generate)
+    result = client.extract_design_parameters_batches(
+        ["First batch", "Second batch"], [source("asset:1:attachment:0", text)])
+    assert result.membrane is None
+    assert extract_parameters("", extracted_parameters=result)["Membrane"] == "Not provided"
+    assert {entry["field"] for entry in result._withheld_evidence} == {"Membrane"}
 
 
 U_VALUE_NOTE = "Notes: Falls Updated to 1:60 and 1:40, U-Value Changed to 0.15W/m\u00b2K"
