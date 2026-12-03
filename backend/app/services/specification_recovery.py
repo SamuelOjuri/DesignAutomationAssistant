@@ -772,9 +772,11 @@ def merge_recovery(initial, recovery, manifest):
     unique = {e.model_dump_json(): e for e in (*retained, *recovery.specification_evidence)}
     initial.specification_evidence = list(unique.values())
     verified, _ = evidence_diagnostics(initial, manifest)
-    # A populated scalar without any requested citation can never be published.
+    # A populated scalar without an applicable citation can never be published.
     # Withdraw it when a literal, verified non-request candidate identifies that
     # exact fact (e.g. achieved U-value, existing drawing), even if recovery restated it.
+    # Applicable candidates are requested facts and described existing Decking; an
+    # existing deck excluded as unadopted attached context does not support the scalar.
     for name in type(initial).model_fields:
         if name.startswith("specification_"):
             continue
@@ -784,14 +786,11 @@ def merge_recovery(initial, recovery, manifest):
         label = next((canonical_label(k) for k in recovery.as_canonical_parameters()
                       if k.lower().replace("-", "_").replace(" ", "_") == name), None)
         if label not in verified or any(
-                e["role"] == "requested"
-                and _normal(_comparable_value(label, value)) == _normal(_comparable_value(label, e["value"]))
+                _normal(_comparable_value(label, value)) == _normal(_comparable_value(label, e["value"]))
                 for e in verified[label].get("candidates", [])):
             continue
         for evidence in initial.specification_evidence:
             source = sources.get(evidence.source_id)
-            if label == "Decking" and evidence.role == "baseline":
-                continue  # Described existing decking remains an applicable fact.
             if (evidence.field == label and evidence.role in {"achieved", "baseline", "withdrawn", "lookup"}
                     and _normal(_comparable_value(label, value)) == _normal(_comparable_value(label, evidence.value))
                     and source and source["status"] == "read"

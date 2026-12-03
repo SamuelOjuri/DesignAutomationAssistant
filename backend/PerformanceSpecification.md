@@ -957,13 +957,28 @@ is unchanged.
 
 A populated scalar with no `requested` citation can never be published. It is now
 withdrawn whenever a verified non-request candidate (achieved, baseline, withdrawn
-or lookup; never applicable baseline Decking) states the same value, reading
+or lookup) states the same value and no applicable candidate states it, reading
 reference dashes and U-value unit spacing as presentation, even when the recovery
 response restates the scalar. Each withdrawal is audited as `Verified fact is not a
 current request`. For item `3305468770` (job `246c1170`), both responses filled
 Drawing Reference `FA18910_26.01 - A` and Revision `26.01 - A` from two baseline
 citations of an attachment's `PROJECT DETAILS` block, so recovery could never clear
 them. Both scalars are now withdrawn and the reference remains baseline identity.
+
+Described existing Decking (a `baseline` Decking citation) supports the Decking
+scalar only when it is an applicable candidate. An existing deck that verification
+excludes, for example as `Attached email evidence is not part of its adopted current
+request`, is now a verified non-request fact like any other, so a scalar stating it
+is withdrawn and audited as `Verified fact is not a current request`. Previously every
+baseline Decking citation was exempt from withdrawal, and recovery only fills empty
+scalars, so such a value could never be cleared. Item `3408952565` (job `686e38a9`)
+failed all three attempts this way on 3 December: Decking `225mm Concrete + Cement
+Board 12.5mm` came from an existing `TP17492_25.01 - A` drawing inside an attached
+email that the current request did not adopt, even though the recovery response
+itself said the value should stay empty. A read-only replay of its stored extraction
+now completes with Decking empty and no issues; an amendment can still take Decking
+from Monday CRM. This changes extraction recovery only; `output-v22` is unchanged.
+Already failed jobs keep their exhausted attempt budget; use the operator retry.
 
 When every outer email was sent from a configured internal domain and no external
 client request exists (for example, a salesperson asking sales for a design "for" a

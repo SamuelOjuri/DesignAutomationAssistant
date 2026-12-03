@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.app.config import settings
 from backend.app.services.legacy_enquiry.llm import LegacyGeminiClient
 from backend.app.services.legacy_enquiry.parameter_extraction import extract_parameters
 from backend.app.services.performance_specification_evidence import (
@@ -20,6 +21,7 @@ from backend.app.services.specification_semantics import (
     SpecificationEvidence, drawing_reference_key, scale_ratio, tp_reference_revision,
 )
 from backend.tests.test_specification_evidence import SENT, candidate, extraction, source
+from backend.tests.test_nested_email_evidence import candidate as attached_candidate, request_sources
 from backend.tests.test_specification_publication_hardening import extract_twice, parameters
 
 
@@ -1007,6 +1009,31 @@ def test_scalar_cited_only_as_existing_drawing_is_withdrawn_even_if_recovery_res
     assert resolve_email_evidence(payload)[0]["Drawing Reference"] is None
     candidates, reason = resolve_baseline_drawing_identity(payload)
     assert [c["value"] for c in candidates] == [FA_REFERENCE] and reason is None
+
+
+# Render job 686e38a9 (item 3408952565) failed all three attempts: Decking was
+# filled from an existing drawing inside an attached email the request did not adopt.
+EXISTING_DECK = "225mm Concrete + Cement Board 12.5mm"
+EXISTING_DECK_NOTE = f"U Value Calculation(s) Based On A {EXISTING_DECK} Deck Construction."
+
+
+@pytest.mark.parametrize("adopted", [False, True])
+def test_existing_deck_outside_the_adopted_request_is_withdrawn(monkeypatch, adopted):
+    monkeypatch.setattr(settings, "design_processing_internal_email_domains", "taperedplus.co.uk")
+    manifest = request_sources(child_body=EXISTING_DECK_NOTE, **(
+        {} if adopted else {"outer_body": "Earlier correspondence for information."}))
+    deck = attached_candidate("Decking", EXISTING_DECK, EXISTING_DECK_NOTE, role="baseline")
+    initial = parameters(decking=EXISTING_DECK, specification_evidence=[deck])
+    result = extract_twice(initial, parameters(specification_evidence=[deck]), manifest)
+    raw, provenance, issues = resolve_email_evidence(extraction_payload(result, manifest))
+    withdrawn = [r for r in result._evidence_repairs if r.get("field") == "Decking"]
+    assert "Decking" not in issues
+    if adopted:  # Described existing decking of the adopted request remains applicable.
+        assert result.decking == raw["Decking"] == EXISTING_DECK and not withdrawn
+    else:
+        assert result.decking is None and raw["Decking"] is None
+        assert provenance["Decking"]["excludedCandidates"]
+        assert withdrawn[0]["reason"] == "Verified fact is not a current request"
 
 
 def test_scalar_with_a_different_baseline_value_is_not_withdrawn():
