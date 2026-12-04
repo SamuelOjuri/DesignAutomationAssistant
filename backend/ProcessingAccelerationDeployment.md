@@ -439,6 +439,24 @@ reconciliation, API and specification publisher from the same revision, then run
 `python -m backend.app.services.design_processing_reconciliation --item-id 3377374422 --retry-failed`
 once the item is confirmed failed/current.
 
+The 4 December update also keeps the pipeline identity and needs no migration. From
+about 10:33 to 10:38 UTC Supabase Storage stalled reads of stored artifacts on both
+design workers. Publication job `369774f4` (item `3411430260`) timed out reading its
+3.6 KB match report on attempts 1 and 2 and only published on attempt 3 of 3; job
+`de2d878f` (item `3411668361`) recovered on attempt 2. Each failure logged a full
+traceback, and the storage library's internal retries were invisible. Artifact reads
+now use their own connection (not storage3's shared HTTP/2 client), retry only
+transient failures with jitter, and log each retried try at WARNING. A publication
+attempt that fails on Storage or Monday unavailability no longer consumes a normal
+attempt for `DESIGN_PROCESSING_TRANSIENT_RETRY_WINDOW_SECONDS` (default `3600`; `0`
+restores the old behaviour). It is logged as one `transient_failure` event, and the
+traceback is logged only if the job then fails. Each job keeps its last ten failures
+in `result_json.attemptFailures`, so a completed retry no longer erases why earlier
+attempts failed. `backend/scripts/verify_design_processing_storage.py` now checks the
+same read path. Deploy the design workers, reconciliation, API and specification
+publisher from the same revision; the API and specification worker also read stored
+artifacts this way.
+
 Local verification on 11 November exercised the backend tests, PostgreSQL checks,
 44 frontend Node tests and the frontend production build. Browser journey
 assertions were not completed: the in-app browser was unavailable and the

@@ -17,6 +17,7 @@ from ..models import (
 from .auto_sync import utc_now
 from ..config import settings
 from .design_processing_execution import run_interruptible_analysis
+from .design_processing_failures import RETAINED_FAILURE_KEYS
 from .design_processing_inputs import DesignProcessingTargetSnapshot
 from .design_processing_policy import design_scope_exclusion
 from .design_processing_artifacts import (
@@ -222,8 +223,14 @@ def _update_job_progress(
     completed_stage: str,
 ) -> None:
     progress = (job.result_json or {}).get("progress")
+    retained_failures = {
+        key: value
+        for key, value in (job.result_json or {}).items()
+        if key in RETAINED_FAILURE_KEYS
+    }
     job.result_json = {
         **({"progress": progress} if progress is not None else {}),
+        **retained_failures,
         "schemaVersion": 1,
         **_identity_payload(identity),
         "completedStage": completed_stage,

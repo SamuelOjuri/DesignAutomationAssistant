@@ -180,6 +180,9 @@ class Settings(BaseSettings):
     design_processing_unavailable_recheck_seconds: int = Field(default=3600, ge=1)
     design_processing_excluded_recheck_seconds: int = Field(default=604800, ge=1)
     design_processing_settled_recheck_seconds: int = Field(default=3600, ge=1)
+    # How long Storage/Monday outages may retry a publication without spending
+    # its normal attempts; 0 counts every failure.
+    design_processing_transient_retry_window_seconds: int = Field(default=3600, ge=0, le=86400)
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -28,6 +28,15 @@ from .design_processing_artifacts import (
 from .design_processing_locks import lock_design_processing_item_and_job
 from .design_processing_observability import log_design_processing_event
 from .design_processing_diagnostics import source_runtime_diagnostics
+from .design_processing_failures import (
+    ATTEMPT_FAILURES_KEY,
+    TRANSIENT_RETRY_KEY,
+    append_attempt_failure,
+    is_transient_external_failure,
+    next_transient_retry,
+    transient_retry_allowed,
+    transient_retry_at,
+)
 from .design_processing_policy import design_scope_exclusion
 from .design_processing_pipeline import (
     AssetDownloader,
@@ -964,6 +973,9 @@ def _record_execution_failure(
     source_manifest=None,
     evidence_failure=None,
     source_review=None,
+    error_type: Optional[str] = None,
+    transient: bool = False,
+    attempts_before: Optional[int] = None,
 ) -> str:
     item, job = lock_design_processing_item_and_job(db, job_id)
     if job is None:
@@ -984,11 +996,59 @@ def _record_execution_failure(
         diagnostics[SOURCE_ANALYSIS_REVIEW_KEY] = source_review
     else:
         diagnostics.pop(SOURCE_ANALYSIS_REVIEW_KEY, None)
-    if diagnostics != (job.result_json or {}):
-        job.result_json = diagnostics
     # Retrying cannot change a byte-level rejection or a source-review decision.
     permanent = source_review is not None or permanent_source_failure(source_manifest)
-    if execution_identity(job) is None:
+    transient_record = diagnostics.get(TRANSIENT_RETRY_KEY)
+    # Publication is idempotent, so a Storage/Monday outage is not evidence against
+    # it. Within the window it keeps its normal attempts for failures a retry may
+    # not fix (4 December: job 369774f4 needed all three during a Storage stall).
+    refund_attempt = (
+        transient
+        and not permanent
+        and attempts_before is not None
+        and job.execution_kind == "publication"
+        and execution_identity(job) is not None
+        and transient_retry_allowed(
+            transient_record,
+            now=now,
+            window_seconds=settings.design_processing_transient_retry_window_seconds,
+        )
+    )
+    stage = job.stage
+    attempt_elapsed = (
+        round(_elapsed_seconds(now, job.locked_at), 1) if job.locked_at is not None else None
+    )
+    # An unassigned execution's attempt is counted below rather than at claim.
+    attempt_number = job.attempt_count + (1 if execution_identity(job) is None else 0)
+    diagnostics[ATTEMPT_FAILURES_KEY] = append_attempt_failure(
+        diagnostics.get(ATTEMPT_FAILURES_KEY),
+        {
+            "attempt": attempt_number,
+            "at": now.isoformat(),
+            "executionKind": job.execution_kind,
+            "stage": stage,
+            "errorType": error_type,
+            "error": error[:500],
+            "transient": transient,
+            "counted": not refund_attempt,
+        },
+    )
+    if refund_attempt:
+        transient_record = next_transient_retry(transient_record, now=now)
+        diagnostics[TRANSIENT_RETRY_KEY] = transient_record
+    if diagnostics != (job.result_json or {}):
+        job.result_json = diagnostics
+    if refund_attempt:
+        job.attempt_count = min(job.attempt_count, attempts_before)
+        schedule_execution_retry(
+            item,
+            job,
+            scheduled_for=transient_retry_at(now, transient_record["count"]),
+            error=error,
+            now=now,
+        )
+        outcome = "retry_wait"
+    elif execution_identity(job) is None:
         job.attempt_count += 1
         job.last_error = error
         job.locked_at = None
@@ -1021,8 +1081,39 @@ def _record_execution_failure(
         )
         outcome = "retry_wait"
     terminal_failure = _terminal_analysis_failure(job)
+    transient_event = (
+        {
+            "board_id": job.board_id,
+            "item_id": job.item_id,
+            "job_id": str(job.id),
+            "execution_kind": job.execution_kind,
+            "stage": stage,
+            "error_type": error_type,
+            "error": error[:300],
+            "attempt_refunded": refund_attempt,
+            "attempt_count": job.attempt_count,
+            "max_attempts": job.max_attempts,
+            "transient_retry_count": (transient_record or {}).get("count"),
+            "attempt_elapsed_seconds": attempt_elapsed,
+            "outcome": outcome,
+            "retry_at": (
+                job.scheduled_for.isoformat()
+                if outcome == "retry_wait" and job.scheduled_for is not None
+                else None
+            ),
+        }
+        if transient
+        else None
+    )
     db.commit()
     _log_terminal_analysis_failure(terminal_failure)
+    if transient_event is not None:
+        log_design_processing_event(
+            logger,
+            "transient_failure",
+            level=logging.ERROR if outcome == "failed" else logging.WARNING,
+            **transient_event,
+        )
     return outcome
 
 
@@ -1035,6 +1126,9 @@ def _record_execution_failure_safely(
     source_manifest=None,
     evidence_failure=None,
     source_review=None,
+    error_type: Optional[str] = None,
+    transient: bool = False,
+    attempts_before: Optional[int] = None,
 ) -> str:
     try:
         return run_transaction_with_retry(
@@ -1048,6 +1142,9 @@ def _record_execution_failure_safely(
                 source_manifest=source_manifest,
                 evidence_failure=evidence_failure,
                 source_review=source_review,
+                error_type=error_type,
+                transient=transient,
+                attempts_before=attempts_before,
             ),
             operation_name=f"record design-processing job {job_id} failure",
             retry_if=is_postgres_deadlock,
@@ -1342,6 +1439,7 @@ def execute_claimed_analysis_job(
                 job_id,
                 worker_id=worker_id,
                 error=f"{mismatch}; mismatch recovery failed: {recovery_exc}"[:2000],
+                error_type=type(recovery_exc).__name__,
             )
     except Exception as exc:
         db.rollback()
@@ -1374,12 +1472,16 @@ def execute_claimed_analysis_job(
         except Exception:
             db.rollback()
             logger.warning("Could not check current eligibility after job %s failed", job_id)
-        logger.exception("Design-processing job %s failed runtime=%s", job_id, json.dumps({
-            "worker_id": worker_id,
-            **runtime_diagnostics(settings.design_processing_extraction_model, settings.design_processing_thinking_level),
-            **source_runtime_diagnostics(),
-        }))
-        return _record_execution_failure_safely(
+        transient = is_transient_external_failure(exc)
+        if not transient:
+            logger.exception("Design-processing job %s failed runtime=%s", job_id, json.dumps({
+                "worker_id": worker_id,
+                **runtime_diagnostics(settings.design_processing_extraction_model, settings.design_processing_thinking_level),
+                **source_runtime_diagnostics(),
+            }))
+        # A known Storage/Monday outage is reported by the one-line transient_failure
+        # event; its traceback is only worth logging once retries are exhausted.
+        outcome = _record_execution_failure_safely(
             db,
             job_id,
             worker_id=worker_id,
@@ -1387,7 +1489,13 @@ def execute_claimed_analysis_job(
             source_manifest=getattr(exc, "manifest", None),
             evidence_failure=getattr(exc, "evidence_failure", None),
             source_review=exc.details if isinstance(exc, SourceAnalysisReviewRequired) else None,
+            error_type=type(exc).__name__,
+            transient=transient,
+            attempts_before=attempts_before,
         )
+        if transient and outcome == "failed":
+            logger.error("Design-processing job %s failed after transient errors", job_id, exc_info=exc)
+        return outcome
 
 
 def execute_claimed_design_processing_job(
@@ -1494,6 +1602,7 @@ def run_worker_once(
                     job.id,
                     worker_id=resolved_worker_id,
                     error=str(exc)[:2000],
+                    error_type=type(exc).__name__,
                 )
             outcomes[outcome] = outcomes.get(outcome, 0) + 1
             log_design_processing_event(

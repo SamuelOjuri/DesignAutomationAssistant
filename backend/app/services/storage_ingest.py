@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 _RETRYABLE_STORAGE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 _MAX_STORAGE_UPLOAD_ATTEMPTS = 5
 _MAX_GENERIC_HTML_UPLOAD_ATTEMPTS = 3
+_MAX_STORAGE_DOWNLOAD_ATTEMPTS = 4
+_STORAGE_DOWNLOAD_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
 _STORAGE_STATUS_STORED = "stored"
 _STORAGE_STATUS_UNSUPPORTED = "unsupported"
 _STORAGE_ERROR_OBJECT_TOO_LARGE = "object_too_large"
@@ -100,7 +102,7 @@ def _is_storage_object_too_large_response(response: httpx.Response) -> bool:
     return isinstance(detail, dict) and detail.get("code") == "EntityTooLarge"
 
 
-def _is_retryable_storage_error(exc: BaseException) -> bool:
+def is_retryable_storage_error(exc: BaseException) -> bool:
     if isinstance(exc, httpx.TransportError):
         return True
     return isinstance(exc, httpx.HTTPStatusError) and _is_retryable_storage_response(
@@ -124,25 +126,34 @@ def _stop_storage_upload_retry(retry_state: RetryCallState) -> bool:
     )
 
 
+def _storage_object_url(bucket: str, path: str) -> str:
+    return f"{settings.supabase_url.rstrip('/')}/storage/v1/object/{bucket}/{path}"
+
+
+def _storage_auth_headers() -> Dict[str, str]:
+    api_key = settings.supabase_service_role_key
+    headers = {"apikey": api_key}
+    if not api_key.startswith("sb_"):
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
 @retry(
     stop=_stop_storage_upload_retry,
     wait=wait_random_exponential(multiplier=1, min=4, max=60),
-    retry=retry_if_exception(_is_retryable_storage_error),
+    retry=retry_if_exception(is_retryable_storage_error),
     reraise=True,
 )
 def upload_with_retry(bucket: str, path: str, file_content: Any, content_type: str):
     """
     Uploads file directly using httpx to allow for custom timeouts.
     """
-    url = f"{settings.supabase_url.rstrip('/')}/storage/v1/object/{bucket}/{path}"
-    api_key = settings.supabase_service_role_key
+    url = _storage_object_url(bucket, path)
     headers = {
-        "apikey": api_key,
+        **_storage_auth_headers(),
         "Content-Type": content_type,
         "x-upsert": "true"
     }
-    if not api_key.startswith("sb_"):
-        headers["Authorization"] = f"Bearer {api_key}"
     
     # timeout=300.0 means 5 minutes for connect/read/write/pool
     with httpx.Client(timeout=300.0) as client:
@@ -168,6 +179,43 @@ def upload_with_retry(bucket: str, path: str, file_content: Any, content_type: s
                 _storage_error_detail(response),
             )
         response.raise_for_status()
+
+
+def _log_storage_download_retry(retry_state: RetryCallState) -> None:
+    exc = retry_state.outcome.exception() if retry_state.outcome else None
+    response_details = (
+        f" status={exc.response.status_code}"
+        f" response_headers={_storage_response_log_metadata(exc.response)}"
+        if isinstance(exc, httpx.HTTPStatusError)
+        else ""
+    )
+    call = {**dict(zip(("bucket", "path"), retry_state.args)), **retry_state.kwargs}
+    logger.warning(
+        "Supabase storage download failed; retrying attempt=%s/%s wait_seconds=%.1f "
+        "bucket=%s path=%s error_type=%s%s",
+        retry_state.attempt_number,
+        _MAX_STORAGE_DOWNLOAD_ATTEMPTS,
+        retry_state.upcoming_sleep,
+        call.get("bucket"),
+        call.get("path"),
+        type(exc).__name__,
+        response_details,
+    )
+
+
+@retry(
+    stop=stop_after_attempt(_MAX_STORAGE_DOWNLOAD_ATTEMPTS),
+    wait=wait_random_exponential(multiplier=1, min=1, max=15),
+    retry=retry_if_exception(is_retryable_storage_error),
+    before_sleep=_log_storage_download_retry,
+    reraise=True,
+)
+def download_with_retry(bucket: str, path: str) -> bytes:
+    """Read a private object over a fresh connection, retrying only transient failures."""
+    with httpx.Client(timeout=_STORAGE_DOWNLOAD_TIMEOUT, follow_redirects=True) as client:
+        response = client.get(_storage_object_url(bucket, path), headers=_storage_auth_headers())
+        response.raise_for_status()
+        return response.content
 
 def sanitize_filename(name: str) -> str:
     cleaned = name.strip().replace("\\", "_").replace("/", "_")

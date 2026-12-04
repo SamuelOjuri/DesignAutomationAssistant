@@ -8,7 +8,6 @@ import uuid
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from ..monday_client import MondayFileColumnAsset
 from ..models import DesignProcessingArtifact, DesignProcessingItem
@@ -20,7 +19,7 @@ from .design_processing_state import (
 )
 from .legacy_enquiry.formatting import build_ai_data_csv_bytes
 from .match_report import MatchReport, render_match_report_pdf
-from .storage_ingest import upload_with_retry
+from .storage_ingest import download_with_retry, upload_with_retry
 
 
 class ArtifactIntegrityError(RuntimeError):
@@ -57,17 +56,10 @@ class SupabaseDesignArtifactStorage:
     ) -> None:
         upload_with_retry(bucket, object_key, content, content_type)
 
-    @retry(
-        stop=stop_after_attempt(5),
-        wait=wait_exponential(multiplier=1, min=1, max=30),
-        retry=retry_if_exception_type(Exception),
-        reraise=True,
-    )
     def read_private(self, bucket: str, object_key: str) -> bytes:
-        from ..supabase_client import supabase
-
-        content = supabase.storage.from_(bucket).download(object_key)
-        return bytes(content)
+        # Not storage3's shared HTTP/2 client: each read gets its own connection
+        # and retries only transient failures (4 December Storage stall).
+        return download_with_retry(bucket, object_key)
 
 
 @dataclass(frozen=True, slots=True)

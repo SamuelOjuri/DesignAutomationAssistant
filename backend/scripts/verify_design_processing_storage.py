@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from storage3.exceptions import StorageApiError
 
 from backend.app.config import settings
-from backend.app.services.storage_ingest import upload_with_retry
+from backend.app.services.storage_ingest import download_with_retry, upload_with_retry
 from backend.app.supabase_client import supabase
 
 
@@ -89,7 +89,8 @@ def verify_private_storage_round_trip(*, create_bucket: bool = False) -> Storage
             "text/plain",
         )
         uploaded = True
-        downloaded = bucket.download(object_key)
+        # The same read path the design workers use for stored artifacts.
+        downloaded = download_with_retry(bucket_name, object_key)
         downloaded_sha256 = hashlib.sha256(downloaded).hexdigest()
         if downloaded_sha256 != content_sha256:
             raise StorageVerificationError(

@@ -449,6 +449,77 @@ def test_storage_upload_limits_generic_html_bad_request_retries(monkeypatch):
     assert upload_attempts == 3
 
 
+def test_storage_download_retries_transient_failures_on_fresh_connections(monkeypatch, caplog):
+    # 4 December: a Storage stall timed out 3.6 KB artifact reads on both workers.
+    request = httpx.Request("GET", "https://example.supabase.co/storage/v1/object/bucket/report.pdf")
+    outcomes = [
+        httpx.ReadTimeout("The read operation timed out", request=request),
+        httpx.Response(503, request=request, text="upstream unavailable"),
+        httpx.Response(200, request=request, content=b"pdf-content"),
+    ]
+    clients = []
+    urls = []
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            clients.append(kwargs)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            pass
+
+        def get(self, url, headers):
+            urls.append(url)
+            outcome = outcomes.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    monkeypatch.setattr(storage_ingest.httpx, "Client", FakeClient)
+    download_with_no_wait = storage_ingest.download_with_retry.retry_with(wait=wait_none())
+
+    with caplog.at_level(logging.WARNING, logger=storage_ingest.__name__):
+        content = download_with_no_wait("bucket", "design-processing/report.pdf")
+
+    assert content == b"pdf-content"
+    assert len(clients) == 3
+    assert all(url.endswith("/storage/v1/object/bucket/design-processing/report.pdf") for url in urls)
+    retries = [record.getMessage() for record in caplog.records if "retrying" in record.getMessage()]
+    assert len(retries) == 2
+    assert "error_type=ReadTimeout" in retries[0]
+    assert "status=503" in retries[1]
+
+
+def test_storage_download_does_not_retry_a_missing_object(monkeypatch):
+    request = httpx.Request("GET", "https://example.supabase.co/storage/v1/object/bucket/missing.pdf")
+    attempts = 0
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            pass
+
+        def get(self, url, headers):
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(404, request=request, json={"error": "not_found"})
+
+    monkeypatch.setattr(storage_ingest.httpx, "Client", FakeClient)
+    download_with_no_wait = storage_ingest.download_with_retry.retry_with(wait=wait_none())
+
+    with pytest.raises(httpx.HTTPStatusError):
+        download_with_no_wait("bucket", "missing.pdf")
+
+    assert attempts == 1
+
+
 def test_email_pipeline_cleans_pdf_attachments_skipped_by_limit(monkeypatch, tmp_path):
     task = Task(
         external_task_key="acct:1882196103:item-1",

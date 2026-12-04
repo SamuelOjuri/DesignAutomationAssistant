@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import timedelta, timezone
 import hashlib
 import json
+import logging
 import uuid
 
+import httpx
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -23,6 +25,10 @@ from backend.app.services.auto_sync import utc_now
 from backend.app.services.design_processing_artifacts import (
     build_artifact_object_key,
     deterministic_artifact_filenames,
+)
+from backend.app.services.design_processing_failures import (
+    ATTEMPT_FAILURES_KEY,
+    TRANSIENT_RETRY_KEY,
 )
 from backend.app.services.design_processing_inputs import (
     DesignEmailAsset,
@@ -326,6 +332,19 @@ class MemoryArtifactStorage:
 
     def read_private(self, bucket, object_key):
         return self.objects[(bucket, object_key)]
+
+
+class StalledReportStorage(MemoryArtifactStorage):
+    def __init__(self, objects, *, failures):
+        super().__init__()
+        self.objects = objects
+        self.failures = failures
+
+    def read_private(self, bucket, object_key):
+        if "Matched_Projects_" in object_key and self.failures:
+            self.failures -= 1
+            raise httpx.ReadTimeout("The read operation timed out")
+        return super().read_private(bucket, object_key)
 
 
 class PublicationGateway:
@@ -819,6 +838,75 @@ def test_report_retry_does_not_repeat_columns_or_ai_upload(db_session):
     item = db_session.query(DesignProcessingItem).one()
     assert item.latest_published_input_revision == identity.input_revision
     assert item.state == "ready_for_review"
+
+
+def _make_job_due(db, job_id):
+    job = db.get(DesignProcessingJob, job_id)
+    job.scheduled_for = utc_now() - timedelta(seconds=1)
+    job.next_retry_at = job.scheduled_for
+    db.commit()
+
+
+def test_storage_outage_does_not_spend_publication_attempts(db_session, caplog):
+    # 4 December: job 369774f4 (item 3411430260) only published on attempt 3 of 3
+    # after Supabase Storage stalled reading its 3.6 KB match report.
+    identity, _, job, storage, _ = _seed_publication(db_session)
+    gateway = PublicationGateway(_publication_snapshot(identity))
+    stalled = StalledReportStorage(storage.objects, failures=job.max_attempts + 1)
+
+    for retry_number in range(1, job.max_attempts + 2):
+        failed_at = utc_now()
+        with caplog.at_level(logging.WARNING):
+            assert _run_publication(db_session, gateway, stalled).retry_wait == 1
+        job = db_session.get(DesignProcessingJob, job.id)
+        assert (job.status, job.attempt_count) == ("retry_wait", 0)
+        if retry_number == 1:
+            scheduled_for = job.scheduled_for.replace(tzinfo=timezone.utc)
+            assert 47 <= (scheduled_for - failed_at).total_seconds() <= 73
+        _make_job_due(db_session, job.id)
+
+    assert _run_publication(db_session, gateway, stalled).published == 1
+
+    job = db_session.get(DesignProcessingJob, job.id)
+    item = db_session.query(DesignProcessingItem).one()
+    assert (job.status, job.attempt_count, item.state) == ("completed", 1, "ready_for_review")
+    assert job.result_json[TRANSIENT_RETRY_KEY]["count"] == job.max_attempts + 1
+    assert [
+        (failure["stage"], failure["errorType"], failure["transient"], failure["counted"])
+        for failure in job.result_json[ATTEMPT_FAILURES_KEY]
+    ] == [("uploading_match_report", "ReadTimeout", True, False)] * (job.max_attempts + 1)
+    worker_records = [
+        record for record in caplog.records
+        if record.name == "backend.app.services.design_processing_worker"
+    ]
+    assert not [record for record in worker_records if record.levelno >= logging.ERROR]
+    assert sum("transient_failure" in record.getMessage() for record in worker_records) == (
+        job.max_attempts + 1
+    )
+
+
+def test_storage_outage_after_the_retry_window_spends_attempts(db_session, monkeypatch, caplog):
+    monkeypatch.setattr(settings, "design_processing_transient_retry_window_seconds", 0)
+    identity, _, job, storage, _ = _seed_publication(db_session)
+    job.max_attempts = 1
+    db_session.commit()
+    gateway = PublicationGateway(_publication_snapshot(identity))
+
+    with caplog.at_level(logging.WARNING):
+        result = _run_publication(
+            db_session, gateway, StalledReportStorage(storage.objects, failures=1),
+        )
+
+    job = db_session.get(DesignProcessingJob, job.id)
+    assert result.failed == 1
+    assert (job.status, job.attempt_count) == ("failed", 1)
+    assert job.result_json[ATTEMPT_FAILURES_KEY][-1]["counted"] is True
+    assert TRANSIENT_RETRY_KEY not in job.result_json
+    assert [
+        record for record in caplog.records
+        if record.levelno == logging.ERROR and record.exc_info
+        and "after transient errors" in record.getMessage()
+    ]
 
 
 def test_publication_retry_cancels_when_mode_no_longer_allows_writes(db_session):
