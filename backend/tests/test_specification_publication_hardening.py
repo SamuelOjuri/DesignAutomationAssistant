@@ -320,6 +320,7 @@ def test_verified_constraints_are_published_and_bad_notes_preserve_last_pdf(case
     revision = current(case).current_revision
     text = pdf_text(case.gateway.uploads[-1][1])
     assert snippet in text and "Request constraints and context" in text
+    assert "Constraint \u00b7 Source: " in text
     assert text.index("Decking:") < text.index("Request constraints and context")
     assert current(case).review_json["status"] == "published_with_review"
     bad = deepcopy(data)

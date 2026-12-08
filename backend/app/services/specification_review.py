@@ -281,16 +281,7 @@ def observe_publication_source(db, review, *, expected_state: ReviewDecisionStat
            source=source, explanation="Publication refreshed the relevant source identity")
 
 
-def invalidate_publication_approval(db, review, *, reason):
-    """Clear completion when live input no longer matches available extraction.
-
-    The publisher already holds the specification and review locks. Audit against
-    the previously approved snapshot; unavailable extraction must never be
-    relabelled as a newly analysed source or discard the saved decisions.
-    """
-    if review is None or review.current_approval_id is None:
-        return
-    approval = db.get(PerformanceSpecificationApproval, review.current_approval_id)
+def _approval_snapshot(db, review, approval):
     artifact = db.get(PerformanceSpecificationArtifact, (
         review.board_id, review.item_id, approval.artifact_revision,
     ))
@@ -303,9 +294,67 @@ def invalidate_publication_approval(db, review, *, reason):
             base_source_fingerprint=approval.source_fingerprint,
         ).order_by(PerformanceSpecificationReviewEvent.created_at.desc()).first()
         snapshot = event.source_snapshot_json if event is not None else None
-    source = ReviewSourceSnapshot.model_validate(snapshot)
-    _invalidate(db, review, review_state(review), source, reason=reason)
+    return ReviewSourceSnapshot.model_validate(snapshot)
+
+
+def invalidate_publication_approval(db, review, *, reason):
+    """Clear completion when live input no longer matches available extraction.
+
+    The publisher already holds the specification and review locks. Audit against
+    the previously approved snapshot; unavailable extraction must never be
+    relabelled as a newly analysed source or discard the saved decisions.
+    """
+    if review is None or review.current_approval_id is None:
+        return
+    approval = db.get(PerformanceSpecificationApproval, review.current_approval_id)
+    _invalidate(db, review, review_state(review), _approval_snapshot(db, review, approval), reason=reason)
     review.updated_at = _now()
+
+
+def retain_approval_for_layout_rerender(db, review, artifact, *, published):
+    """Keep completion when ``artifact`` re-renders the approved PDF's content in a new layout.
+
+    A publication revision digests review metadata, model version and PDF layout
+    version, so matching metadata and model version leave only the layout changed.
+    A draft keeps the approval on the still-current PDF. Publishing the draft binds
+    a new approval row, with the original reviewer and time, plus an audit event.
+    Returns False when the caller must invalidate the approval instead. The
+    publisher already holds the specification and review locks.
+    """
+    if review is None or review.current_approval_id is None or artifact is None:
+        return False
+    approval = db.get(PerformanceSpecificationApproval, review.current_approval_id)
+    approved = db.get(PerformanceSpecificationArtifact, (
+        review.board_id, review.item_id, approval.artifact_revision,
+    ))
+    metadata = (approved.source_json or {}).get("review") if approved is not None else None
+    if (metadata is None or approved.model_version != artifact.model_version
+            or (artifact.source_json or {}).get("review") != metadata):
+        return False
+    if not published or approval.artifact_revision == artifact.revision:
+        return True
+    carried = PerformanceSpecificationApproval(
+        id=uuid.uuid4(), monday_account_id=approval.monday_account_id,
+        board_id=approval.board_id, item_id=approval.item_id, artifact_revision=artifact.revision,
+        review_version=approval.review_version, source_fingerprint=approval.source_fingerprint,
+        extraction_identity=approval.extraction_identity, decision_digest=approval.decision_digest,
+        selected_project_board_id=approval.selected_project_board_id,
+        selected_project_item_id=approval.selected_project_item_id,
+        selected_drawing_board_id=approval.selected_drawing_board_id,
+        selected_drawing_item_id=approval.selected_drawing_item_id,
+        actor_app_user_id=approval.actor_app_user_id, actor_monday_user_id=approval.actor_monday_user_id,
+        approved_at=approval.approved_at,
+    )
+    db.add(carried)
+    db.flush()
+    review.current_approval_id = carried.id
+    review.updated_at = _now()
+    state = review_state(review)
+    _event(db, review, command_type="approval_carried_forward", before=state, after=state,
+           source=_approval_snapshot(db, review, approval),
+           explanation=(f"PDF layout re-render of approved revision {approval.artifact_revision}; "
+                        f"approval {approval.id} carried forward as {carried.id}"))
+    return True
 
 
 def _retry(db, review, actor, key, request_digest):

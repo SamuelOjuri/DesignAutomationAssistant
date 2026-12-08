@@ -321,3 +321,43 @@ def test_new_model_pdf_cannot_inherit_previous_pdf_approval(review_case, active)
         publish(case, command(payload))
         assert execute(case) == ["published"]
     assert open_review(case)["status"] == "awaiting_final_review"
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_layout_only_rerender_carries_completion_to_the_new_pdf(review_case, monkeypatch, active):
+    case = review_case
+    _save(case, {label: {"operation": "specify_blank"} for label in FIELD_NAMES},
+        selections={"selected_request_type": "new_enquiry"})
+    _, artifact = _publish(case)
+    payload = open_review(case)
+    source = ReviewSourceSnapshot.model_validate(artifact.source_json["reviewSource"])
+    case.db.commit()
+    approved = reviews.approve_review(case.db, board_id=BOARD, item_id=ITEM, actor=ACTOR,
+        command=reviews.ApproveReview(**command(payload).model_dump()),
+        source=source)
+    original = case.db.get(PerformanceSpecificationApproval, uuid.UUID(approved.approval_id))
+    uploads, model_calls = len(case.gateway.uploads), len(case.calls)
+    if active:
+        move(case, "topics")
+    monkeypatch.setattr(worker, "LAYOUT_VERSION", "test-layout-next")
+    assert run(case) == (["rendered"] if active else ["published"])
+    assert len(case.calls) == model_calls
+    review = case.db.get(PerformanceSpecificationReview, (BOARD, ITEM), populate_existing=True)
+    if active:
+        # The published PDF is unchanged until a reviewer publishes the draft, so is its approval.
+        assert review.current_approval_id == original.id
+        assert len(case.gateway.uploads) == uploads
+        payload = open_review(case)
+        assert payload["status"] == "ready_to_publish"
+        publish(case, command(payload))
+        assert execute(case) == ["published"]
+        review = case.db.get(PerformanceSpecificationReview, (BOARD, ITEM), populate_existing=True)
+    carried = case.db.get(PerformanceSpecificationApproval, review.current_approval_id, populate_existing=True)
+    assert carried.id != original.id
+    assert carried.artifact_revision == current(case).current_revision != original.artifact_revision
+    assert ((carried.actor_monday_user_id, carried.approved_at, carried.decision_digest)
+            == (original.actor_monday_user_id, original.approved_at, original.decision_digest))
+    assert open_review(case)["status"] == "complete"
+    events = case.db.query(PerformanceSpecificationReviewEvent).filter_by(board_id=BOARD, item_id=ITEM)
+    assert events.filter_by(command_type="approval_carried_forward").count() == 1
+    assert events.filter_by(command_type="approval_invalidated").count() == 0

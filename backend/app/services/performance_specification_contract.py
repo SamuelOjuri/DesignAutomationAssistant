@@ -130,11 +130,25 @@ class CADTranslation(BaseModel):
     warnings: list[str] = Field(max_length=64)
 
 
+class RequestNoteDetail(BaseModel):
+    """The parts of one request note, kept apart so the PDF need not parse ``requestNotes``."""
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    snippet: str
+    scope: str | None = None
+    category: str | None = None
+    filename: str
+    observed_at: str | None = Field(default=None, alias="observedAt")
+
+
 class SpecificationPublication(CADTranslation):
     """Application-authored review notes, separate from the model's CAD schema."""
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
     field_reviews: dict[SpecificationField, str] = Field(default_factory=dict, alias="fieldReviews")
     request_notes: list[str] = Field(default_factory=list, alias="requestNotes", max_length=64)
+    # Parallel to request_notes; empty for artifacts published before it existed.
+    request_note_details: list[RequestNoteDetail] = Field(
+        default_factory=list, alias="requestNoteDetails", max_length=64,
+    )
     # Item-level: an unread source cannot be attributed to any one field.
     source_reviews: list[str] = Field(default_factory=list, alias="sourceReviews")
     # Literal human decisions are PDF values, not additions to the CAD schema.
@@ -153,6 +167,8 @@ class SpecificationPublication(CADTranslation):
             raise ValueError("A source review requires nonempty details")
         if any(len(value) > 8192 for value in self.display_values.values()):
             raise ValueError("PDF display values must not exceed the reviewer field limit")
+        if self.request_note_details and len(self.request_note_details) != len(self.request_notes):
+            raise ValueError("Request note details must match the request notes")
         return self
 
 
@@ -496,6 +512,7 @@ def prepare_specification_publication(source, client, *, cached_translation=None
         reason = " ".join(warnings) or "No verified CAD translation could be selected."
         reviews[label] = f"Translation unresolved for source value '{original}'. {reason}"
     values = {**translated.values.model_dump(by_alias=True), **direct}
+    notes = source.get("requestNotes", [])
     return SpecificationPublication.model_validate({
         "values": values, "warnings": translated.warnings, "fieldReviews": reviews,
         "displayValues": display, "fieldSources": sources, "mappingIssues": mapping_issues,
@@ -503,8 +520,12 @@ def prepare_specification_publication(source, client, *, cached_translation=None
         "requestNotes": [
             (f"{note['scope']}: " if note.get("scope") else "") + note["snippet"]
             + f" (Source: {note['filename']}" + (f"; {note['observedAt']}" if note.get("observedAt") else "") + ")"
-            for note in source.get("requestNotes", [])
+            for note in notes
         ],
+        "requestNoteDetails": [{
+            "snippet": note["snippet"], "scope": note.get("scope"), "category": note.get("category"),
+            "filename": note["filename"], "observedAt": note.get("observedAt"),
+        } for note in notes],
         "sourceReviews": list(dict.fromkeys([
             *source_review_notes(source.get("sourceManifest", [])),
             *[issue["detail"] for issue in source.get("reviewSource", {}).get("source_issues", [])],

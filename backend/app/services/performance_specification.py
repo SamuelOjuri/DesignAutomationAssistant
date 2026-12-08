@@ -33,7 +33,8 @@ from .performance_specification_contract import (
     prepare_specification_publication, specification_translation_inputs,
 )
 from .specification_review import (
-    ReviewConflict, invalidate_publication_approval, observe_publication_source, review_state,
+    ReviewConflict, invalidate_publication_approval, observe_publication_source,
+    retain_approval_for_layout_rerender, review_state,
 )
 from .specification_review_contract import SOURCE_POLICY_VERSION, ReviewDecisionState, ReviewSourceSnapshot
 from .specification_references import REFERENCE_PARSER_VERSION
@@ -50,7 +51,7 @@ from .monday_item_availability import (
     availability_decision, availability_read_predicate, observe_item, observe_unavailable,
 )
 from .specification_review_artifacts import build_review_artifact_metadata
-from .performance_specification_pdf import render_performance_specification_pdf
+from .performance_specification_pdf import LAYOUT_VERSION, render_performance_specification_pdf
 from .performance_specification_sources import (
     MondaySpecificationGateway, SpecificationIneligible, SpecificationSourceError,
     SpecificationReviewRequired, SpecificationSourceWaiting,
@@ -660,7 +661,9 @@ def _finish(db, claim, source, publication, *, revision=None, draft_revision=Non
         review = db.query(PerformanceSpecificationReview).filter_by(
             board_id=claim[0], item_id=claim[1],
         ).populate_existing().with_for_update().one_or_none()
-        invalidate_publication_approval(db, review, reason="A different specification PDF has been prepared")
+        artifact = db.get(PerformanceSpecificationArtifact, (claim[0], claim[1], revision or draft_revision))
+        if not retain_approval_for_layout_rerender(db, review, artifact, published=revision is not None):
+            invalidate_publication_approval(db, review, reason="A different specification PDF has been prepared")
     record.source_json = source
     record.prepared_revision = revision or draft_revision
     record.checked_at = utc_now()
@@ -691,7 +694,10 @@ def execute_specification(db, claim, *, gateway, client, storage):
     try:
         record, source = _source(db, claim, gateway)
         model_version = f"{SPECIFICATION_VERSION}:{client.model}:thinking-{client.thinking_level}"
-        revision = digest({"review": source["review"], "modelVersion": model_version})
+        # The layout version republishes items once when the PDF design changes; the
+        # translation cache still hits, and approvals carry forward to the re-render.
+        revision = digest({"review": source["review"], "modelVersion": model_version,
+                           "layoutVersion": LAYOUT_VERSION})
         if record.requested_publication_revision and record.requested_publication_revision != revision:
             record = _record(db, board_id, item_id).one()
             record.requested_publication_revision = None

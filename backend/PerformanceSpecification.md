@@ -45,6 +45,40 @@ unverified evidence for review instead of failing (see *Final-attempt withholdin
 **Incoming Information** defaults to blank and permits reviewer input. Bauder Roof Num
 is optional and extracted only when explicitly stated in email content.
 
+**PDF layout** ([performance_specification_pdf.py](app/services/performance_specification_pdf.py)).
+A navy band shows the document title, the project (Drawing Title, else the holding item)
+and a summary of resolved Company, Contact and Date Received values, the item and the
+review version. Later pages repeat the project in a running header. A status banner
+summarises unresolved fields, source notes and CAD mapping issues (green **No unresolved
+fields** otherwise). Fields keep `FIELD_NAMES` order under the headings Drawing, Request
+details, Client, Thermal performance and Roof build-up, with bold labels, muted **Not
+Provided**/**Not yet assigned** values and **Review required** fields as amber cards.
+Request notes are numbered neutral cards built from `translation_json.requestNoteDetails`
+(scope, snippet, category, filename, observedAt): a bold scope lead-in unless the snippet
+already starts with it, and a category/source/UTC-time citation line. `requestNotes`
+strings remain for compatibility; artifacts without details render them verbatim. The
+footer shows **Page X of Y**. Text uses the bundled Source Sans 3 (SIL OFL 1.1, licence in
+[fonts/source-sans-3](app/services/fonts/source-sans-3)), which covers Latin-1 and Latin
+Extended-A names that Vera could not. For CAD import, every field stays one `Label: value`
+line followed by its own `Source:` line, all text shares one inset column (pypdf prefixes a
+space to a line starting further right than the line before it), and no other line,
+including the band, may begin with `<field label>:`. Output is byte-stable for identical
+inputs (`invariant=1` on the document template).
+
+**Layout refresh.** The publication revision digests review metadata, model version and
+`LAYOUT_VERSION`. Changing `LAYOUT_VERSION` republishes each eligible item once at its next
+recheck (`PERFORMANCE_SPECIFICATION_RECHECK_SECONDS`, default one hour); the translation
+cache still hits, so no model calls are made. Landing Zone items upload automatically;
+active-group items prepare a draft for **Update Published PDF**, keeping the current
+publication. Parked `needs_review` items and Completed Folder items are not refreshed.
+A re-render whose review metadata and model version match the approved artifact keeps its
+completion: a draft leaves the approval on the still-current PDF, and publishing it creates
+a new approval row for the new revision with the original reviewer and time, recorded as an
+`approval_carried_forward` review event. Any content change still invalidates completion.
+Do not bump `SPECIFICATION_VERSION` for layout-only changes; it also invalidates the
+translation cache. A pending publication request for the previous revision is revoked by
+the refresh, so the reviewer requests the new draft instead.
+
 The specification uses the configured design extraction model in a separate,
 schema-constrained LLM translation call. There is no deterministic material-alias
 translator. Backend checks reject unsupported enum strings, invented text/IDs,

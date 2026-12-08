@@ -10,7 +10,7 @@ import pytest
 
 from backend.app.services.legacy_enquiry.llm import LegacyGeminiClient
 from backend.app.services.performance_specification_contract import (
-    CADTranslation, FIELD_NAMES, SPECIFICATION_VERSION, pdf_values,
+    CADTranslation, FIELD_NAMES, SPECIFICATION_VERSION, SpecificationPublication, pdf_values,
     prepare_specification_publication, reviewer_cad_mapping, specification_translation_inputs,
 )
 from backend.app.services.performance_specification_pdf import render_performance_specification_pdf
@@ -231,3 +231,28 @@ def test_long_values_unicode_and_source_labels_remain_selectable_across_pages():
     assert "Zoë Müller & roof <north>" in text
     assert text.count("Source:") == len(FIELD_NAMES)
     assert "Specification review version 1" in text
+
+
+def test_review_cards_section_headings_and_notes_keep_cad_lines_and_render_deterministically():
+    automatic = prepare_specification_publication(source_with(), client()[0]).model_dump(by_alias=True)
+    note = {"scope": "Decking", "snippet": "keep 1:80 falls\nMembrane: Single Ply", "category": "constraint",
+            "filename": "Roof Plan.pdf", "observedAt": "2026-12-07T15:42:07+00:00"}
+    # Scale opens the first section, so its review card directly follows a heading.
+    publication = SpecificationPublication.model_validate({
+        **automatic, "values": {**automatic["values"], "Scale": None},
+        "fieldReviews": {"Scale": "Conflict: 1:50 and 1:100"},
+        # Note lines must not read as Decking or Membrane values, including the snippet's own line break.
+        "requestNotes": ["Decking: keep 1:80 falls\nMembrane: Single Ply (Source: Roof Plan.pdf; 2026-12-07T15:42:07+00:00)"],
+        "requestNoteDetails": [note],
+    })
+    content = render_performance_specification_pdf(publication, item_id="123", revision="cards")
+    text = extracted_text(content)
+    pattern = re.compile(r"^(" + "|".join(re.escape(label) for label in FIELD_NAMES) + r"): *(.*)$", re.MULTILINE)
+    rows = pattern.findall(text)
+    assert [label for label, _ in rows] == list(FIELD_NAMES)
+    assert dict(rows)["Scale"] == "Review required - Conflict: 1:50 and 1:100"
+    assert dict(rows)["Decking"] == "Concrete"
+    normalized = " ".join(text.split())
+    assert "Decking \u2014 keep 1:80 falls Membrane: Single Ply" in normalized
+    assert "Constraint \u00b7 Source: Roof Plan.pdf \u00b7 07 Dec 2026 15:42 UTC" in normalized
+    assert content == render_performance_specification_pdf(publication, item_id="123", revision="cards")
