@@ -6,7 +6,9 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pytest
 
 from backend.app.services.legacy_enquiry import source_documents as sources
-from backend.app.services.specification_semantics import ARCHIVE_MEMBER_REVIEW_STATUS, COMPLETE_SOURCE_STATUSES
+from backend.app.services.specification_semantics import (
+    ARCHIVE_MEMBER_REVIEW_STATUS, COMPLETE_SOURCE_STATUSES, SURVEY_DATA_SKIP_STATUS,
+)
 
 
 def archive_bytes(entries):
@@ -85,3 +87,24 @@ def test_duplicate_mesh_names_keep_distinct_metadata_identities():
     assert records[1]["sourceId"] != records[2]["sourceId"]
     assert records[1]["archiveContentSha256"] == records[2]["archiveContentSha256"]
     assert records[1]["archiveMemberCrc32"] != records[2]["archiveMemberCrc32"]
+
+
+@pytest.mark.parametrize("name", ["R2/Scan_1/height_grid_150mm.csv", "FR1/scan_2/fall_survey.json",
+                                  "R2/Scan_1/fall_survey_points.csv"])
+def test_survey_measurements_are_audited_without_consuming_the_text_budget(monkeypatch, name):
+    # Render jobs 1cc9fdee/a476415e: per-scan grids of 0.4-1.7M characters exhausted the
+    # 500,000-character ZIP text budget, so all three attempts failed.
+    grid = b"point,x_m,y_m,height_above_datum_mm\n" * 100
+    content = archive_bytes([(name, grid), ("project_summary.txt", b"U-Value: 0.12")])
+    monkeypatch.setattr(sources, "MAX_CONTEXT_CHARS", 100)
+    root, survey, summary = sources.extract_source_records(content, "survey.zip", None, source_id="asset:1")
+    assert root["status"] == "expanded:archive" and summary["text"] == "U-Value: 0.12"
+    assert survey["status"] == SURVEY_DATA_SKIP_STATUS and survey["text"] == ""
+    assert survey["contentSha256"] == hashlib.sha256(grid).hexdigest()
+    assert survey["status"] in COMPLETE_SOURCE_STATUSES
+
+
+def test_survey_file_names_outside_a_scan_folder_are_still_read():
+    content = archive_bytes([("exports/fall_survey.json", b'{"gradient": "1:60"}')])
+    _, record = sources.extract_source_records(content, "survey.zip", None, source_id="asset:1")
+    assert record["status"] == "read" and record["text"] == '{"gradient": "1:60"}'

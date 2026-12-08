@@ -6,7 +6,8 @@ from ..config import DESIGN_PROCESSING_PIPELINE_REVISION, settings
 from ..db import database_pool_diagnostics
 from .legacy_enquiry.source_documents import MAX_SOURCE_BYTES
 from .specification_semantics import (
-    ARCHIVE_EXPANDED_STATUS, DWG_SKIP_STATUS, ENCRYPTED_PDF_SKIP_STATUS, UNSUPPORTED_SOURCE_SKIP_STATUS,
+    ARCHIVE_EXPANDED_STATUS, DWG_SKIP_STATUS, ENCRYPTED_PDF_SKIP_STATUS, SURVEY_DATA_SKIP_STATUS,
+    UNSUPPORTED_SOURCE_SKIP_STATUS,
 )
 
 
@@ -18,6 +19,7 @@ def source_runtime_diagnostics():
         "dwg_status": DWG_SKIP_STATUS,
         "encrypted_pdf_status": ENCRYPTED_PDF_SKIP_STATUS,
         "unsupported_format_status": UNSUPPORTED_SOURCE_SKIP_STATUS,
+        "survey_data_status": SURVEY_DATA_SKIP_STATUS,
         "zip_status": ARCHIVE_EXPANDED_STATUS,
         "max_source_bytes": MAX_SOURCE_BYTES,
         "max_source_mib": MAX_SOURCE_BYTES // (1024 * 1024),

@@ -77,11 +77,11 @@ def test_revision_uses_sorted_supported_metadata_records_only():
         files=[
             {"assetId": "00012", "name": "Later.eml"},
             {"assetId": "3", "name": "Earlier.msg"},
-            {"assetId": "9", "name": "Ignored.pdf"},
+            {"assetId": "9", "name": "Ignored.docx"},
         ],
         assets=[
             _asset("12", "Later.eml", size="20"),
-            _asset("9", "Ignored.pdf"),
+            _asset("9", "Ignored.docx"),
             _asset("3", "Earlier.msg", size=10),
         ],
     )
@@ -168,11 +168,49 @@ def test_same_email_column_zip_is_supplementary_without_source_column_configurat
     archive["file_extension"] = extension
     target = parse_design_processing_target(_item(
         files=[{"assetId": "1"}, {"assetId": "2"}, {"assetId": "3"}, {"assetId": "4"}],
-        assets=[_asset("1", "request.eml"), archive, _asset("3", "other-request.MSG"), _asset("4", "ignored.pdf")],
+        assets=[_asset("1", "request.eml"), archive, _asset("3", "other-request.MSG"), _asset("4", "ignored.docx")],
     ))
     assert [asset.filename for asset in target.email_assets] == ["request.eml", "other-request.MSG"]
     assert [asset.filename for asset in target.supplementary_assets] == [filename]
     assert target.input_revision is not None
+
+
+@pytest.mark.parametrize("filename,extension", [
+    ("Site_TaperedView_Report.pdf", "pdf"), ("Site_TaperedView_Report.PDF", "zipx"),
+])
+def test_email_column_pdf_is_supplementary_without_making_an_item_ready(monkeypatch, filename, extension):
+    # Items 3416564109/3418486779: the TaperedView report beside the ZIP held the U-value,
+    # gradient and insulation, but standalone Email-column PDFs were never read.
+    monkeypatch.setattr(settings, "design_processing_source_file_column_ids", [])
+    mail, report = _asset("1", "20261207-160629-b6fd97750c3d.eml"), _asset("2", filename)
+    report["file_extension"] = extension
+    # The intake automation uploads each email's PDF printout under the same name.
+    printout = _asset("3", "20261207-160629-b6fd97750c3d.PDF")
+    assets = [mail, report, printout]
+    without = parse_design_processing_target(_item(files=[{"assetId": "1"}], assets=assets))
+    with_pdf = parse_design_processing_target(_item(
+        files=[{"assetId": "1"}, {"assetId": "2"}, {"assetId": "3"}], assets=assets))
+    printout_only = parse_design_processing_target(_item(files=[{"assetId": "1"}, {"assetId": "3"}], assets=assets))
+    pdf_only = parse_design_processing_target(_item(files=[{"assetId": "2"}], assets=[report]))
+    assert [asset.filename for asset in with_pdf.supplementary_assets] == [filename]
+    assert with_pdf.input_revision not in {None, without.input_revision}
+    assert printout_only.supplementary_assets == ()
+    assert printout_only.input_revision == without.input_revision
+    assert pdf_only.missing_inputs is True and pdf_only.input_revision is None
+
+
+def test_generated_pdf_outputs_in_email_column_remain_ignored(monkeypatch):
+    monkeypatch.setattr(settings, "design_processing_source_file_column_ids", [])
+    mail = _asset("1", "request.eml")
+    generated = [_asset("2", "AI_Data_Preview_2657106977_abc_v22.pdf"),
+                 _asset("3", "Matched_Projects_2657106977_abc_v22.pdf"),
+                 _asset("4", "Project_Performance_Specification_Details_2657106977_1.pdf")]
+    original = parse_design_processing_target(_item(files=[{"assetId": "1"}], assets=[mail]))
+    target = parse_design_processing_target(_item(
+        files=[{"assetId": asset["id"]} for asset in (mail, *generated)], assets=[mail, *generated],
+    ))
+    assert target.supplementary_assets == ()
+    assert target.input_revision == original.input_revision
 
 
 @pytest.mark.parametrize("filename,extension", [
@@ -340,13 +378,14 @@ def test_supported_asset_requires_complete_revision_and_download_metadata(
 
 
 def test_missing_supported_metadata_fails_but_missing_unsupported_metadata_is_ignored():
-    with pytest.raises(DesignProcessingInputError, match="missing item asset metadata"):
-        parse_design_processing_target(
-            _item(files=[{"assetId": "7", "name": "enquiry.msg"}])
-        )
+    for name in ("enquiry.msg", "Site_TaperedView_Report.pdf"):
+        with pytest.raises(DesignProcessingInputError, match="missing item asset metadata"):
+            parse_design_processing_target(
+                _item(files=[{"assetId": "7", "name": name}])
+            )
 
     target = parse_design_processing_target(
-        _item(files=[{"assetId": "8", "name": "drawing.pdf"}])
+        _item(files=[{"assetId": "8", "name": "drawing.dwg"}])
     )
     assert target.missing_email is True
 

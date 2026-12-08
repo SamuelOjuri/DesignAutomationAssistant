@@ -264,8 +264,70 @@ def test_zip_text_budget_stops_after_limit(monkeypatch):
     monkeypatch.setattr(sources, "MAX_CONTEXT_CHARS", 10)
     content = archive_bytes([("a.txt", b"a" * 6), ("b.txt", b"b" * 6), ("c.txt", b"c" * 6)])
     records = sources.extract_source_records(content, "request.zip", None, source_id="zip:1")
-    assert records[0]["error"]["code"] == "archive_text_limit"
+    assert records[0]["error"]["code"] == "archive_plain_text_limit"
     assert len(records) == 3
+    # Directly read text recurs for unchanged bytes, so retrying cannot succeed.
+    assert sources.permanent_source_failure(records)
+
+
+def png_bytes():
+    from PIL import Image
+    output = io.BytesIO()
+    Image.new("RGB", (1, 1)).save(output, format="PNG")
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("entries,transcript,code,permanent", [
+    # Render jobs 1cc9fdee/a476415e retried height-grid CSV text limits three times.
+    ([("height_grid.csv", b"1," * 6)], None, "plain_text_limit", True),
+    ([("plan.png", "png")], "Roof B plan", "source_text_limit", False),
+    ([("a.txt", b"a" * 6), ("plan.png", "png")], "Roof B", "archive_text_limit", False),
+])
+def test_text_limits_are_permanent_only_for_directly_read_text(monkeypatch, entries, transcript, code, permanent):
+    monkeypatch.setattr(sources, "MAX_CONTEXT_CHARS", 10)
+    content = archive_bytes([(name, png_bytes() if data == "png" else data) for name, data in entries])
+    extractor = SimpleNamespace(process_image=lambda content, filename: transcript)
+    records = sources.extract_source_records(content, "request.zip", extractor, source_id="zip:1")
+    failed = [record for record in records if record["status"] not in COMPLETE_SOURCE_STATUSES]
+    assert {record["error"]["code"] for record in failed} == {code}
+    assert sources.permanent_source_failure(records) is permanent
+
+
+def test_email_column_report_pdf_reaches_analysis(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "design_processing_source_file_column_ids", [])
+    mail = EmailMessage()
+    mail["From"], mail["To"], mail["Subject"] = "client@example.com", "design@taperedplus.co.uk", "Roof survey"
+    mail["Date"] = "Mon, 07 Dec 2026 16:06:29 +0000"
+    mail.set_content("Please see the attached TaperedView survey.")
+    contents = {"1": mail.as_bytes(), "2": pdf_bytes()}
+    snapshot = parse_design_processing_target(_item(
+        files=[{"assetId": "1"}, {"assetId": "2"}],
+        assets=[_asset("1", "request.eml", size=len(contents["1"])),
+                _asset("2", "Site_TaperedView_Report.pdf", size=len(contents["2"]))],
+    ))
+
+    def downloader(asset, _access_token):
+        content = contents[asset["id"]]
+        path = tmp_path / asset["name"]
+        path.write_bytes(content)
+        return SimpleNamespace(temp_path=str(path), content_type="application/octet-stream",
+            sha256=hashlib.sha256(content).hexdigest(), size_bytes=len(content))
+
+    downloads = download_design_email_assets((*snapshot.email_assets, *snapshot.supplementary_assets),
+        "unused-token", downloader=downloader)
+    contexts = []
+    try:
+        result = analyze_downloaded_email_assets(downloads, client=SimpleNamespace(
+            process_pdf=lambda content, name: "U-Value: 0.12\nGradient: 1:60",
+            extract_design_parameters=lambda context: contexts.append(context) or parameters(),
+            query_llm=lambda *args: "Roof",
+        ))
+    finally:
+        _remove_downloaded_files(downloads)
+
+    report, = [record for record in result.source_manifest if record["sourceId"] == "asset:2"]
+    assert report["status"] == "read" and report["filename"] == "Site_TaperedView_Report.pdf"
+    assert "U-Value: 0.12\nGradient: 1:60" in contexts[0]
 
 
 @pytest.mark.parametrize("kind", ["invalid", "empty", "crc", "encrypted"])

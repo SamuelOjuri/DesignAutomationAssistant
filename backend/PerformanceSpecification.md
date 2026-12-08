@@ -333,10 +333,27 @@ jobs `65d14c7f`/`ecc45db0`) and a 128-byte MacBinary header attached in place of
 PDF (item `3305268547`, job `e3e10183`) each repeated the same rejection on all
 three attempts. Oversized ZIPs now follow the manual source-review path below.
 
+Text limits on text read directly from the source bytes are permanent too:
+`plain_text_limit` when one TXT/CSV/TSV/JSON/XML/HTML, workbook or Word-body source
+exceeds 500,000 characters, and `archive_plain_text_limit` when such text alone
+exceeds a ZIP's shared text budget. `source_text_limit` and `archive_text_limit`
+remain for budgets reached with PDF/image transcriptions, whose length can differ on
+retry. On 7 December, jobs `1cc9fdee` (item `3416564109`) and `a476415e` (item
+`3418486779`) spent all three attempts on the same TaperedView height-grid text limits.
+
 DWG drawings are intentionally skipped, including inside ZIP archives. Their
 identity/hash and `skipped:dwg` status remain in the source manifest; they are not
 sent to the model and cannot supply field evidence. The remaining readable sources
 can proceed to extraction and publication.
+
+TaperedView per-scan measurement exports inside a `Scan_<n>` folder
+(`height_grid_<n>mm.csv`, `fall_survey.json` and `fall_survey_points.csv`) are
+likewise read only for their audit hash and recorded as `skipped:survey_data`. These
+dense height grids, contours and fall points (0.4-1.7 million characters each for the
+items above) are not sent to the model and do not consume the ZIP text budget; they
+record the measured existing fall, not the requested tapered fall. The project
+summary, `project.json`, annotations and previews are still read, and the same
+filenames outside a scan folder are read normally.
 
 ZIP attachments and configured source ZIPs within the 40 MiB limit are expanded
 in memory. Each read member retains its own source ID, archive-qualified filename,
@@ -345,7 +362,8 @@ source ID. Nested archives share a budget of 100 MiB expanded bytes, 200 entries
 (including directories) and three archive levels. Every archive and readable member must
 also fit the 40 MiB source limit, and extracted text remains subject to the
 500,000-character context limit. No archive paths are extracted to disk; a
-downloaded ZIP above 40 MiB may be read from its downloaded file as described below.
+downloaded ZIP above 40 MiB may be read from its downloaded file, and a nested ZIP is
+streamed to a private temporary file, as described below.
 Containers
 are recorded as `expanded:archive`; only readable members can supply evidence.
 Unsupported document formats are audited as `skipped:unsupported_format`, including
@@ -371,9 +389,9 @@ when its remaining bytes fit, it is read from its downloaded file (never loaded 
 into memory or extracted to disk) under the unchanged member, expansion, depth and
 text limits. Otherwise it is not opened beyond its central directory or sent to the
 model; its original filename, byte count and hash are retained with status
-`review:oversized_archive`. A ZIP above 40 MiB inside an email, or an oversized ZIP
-nested in another archive, is still judged on its whole size and referred for manual
-review before any member is read. Readable emails and other sources continue through analysis.
+`review:oversized_archive`. A ZIP above 40 MiB inside an email is still judged on its
+whole size and referred for manual review before any member is read. Readable emails
+and other sources continue through analysis.
 The worker logs this policy outcome at INFO rather than failing/retrying extraction
 solely because the ZIP is oversized. Other archive limits remain unchanged.
 Item `3381414648` (job `823f5115`) supplied only a 49.55 MiB TaperedView ZIP, of
@@ -387,6 +405,21 @@ the job fails on its first attempt as a permanent source failure. Previously tha
 item's empty inventory reached the model and failed all three attempts with
 `Source manifest is empty or contains duplicate identities`. Only new input can
 change the outcome.
+
+A ZIP nested in another archive is judged on its own processed bytes, so compressed
+OBJ/MTL members inside it no longer count toward the 40 MiB limit, and its container
+bytes are not counted in the parent's. When reached, it is streamed in 1 MiB chunks
+to a private temporary file (never its archive path), hashed and read like a
+downloaded ZIP; its processed bytes join the shared 100 MiB expansion budget. If they
+exceed 40 MiB, only that nested ZIP is recorded as `review:oversized_archive` and the
+parent's other members are still read. Nested containers share a 512 MiB unpacking
+allowance per archive; an archive whose nested ZIPs would exceed it is referred as
+`review:oversized_archive` (code `nested_archive_limit`) before its members are read.
+Item `3412696683` (job `4fd96d99`)
+supplied only a 185.1 MiB ZIP of four nested TaperedView ZIPs (35-65 MiB each, mostly
+OBJ mesh). The whole ZIP was referred unread, and the job failed with `No readable
+source`. It is now expanded: about 21 MiB of previews, JSON and summaries are read,
+and 26 mesh/material members are referred for review.
 
 Specification Review and the PDF explicitly recommend downloading/reviewing the
 original ZIP, recording necessary specification corrections or supplying smaller
@@ -403,6 +436,26 @@ provide extraction inputs when no `.eml`/`.msg` was supplied. Ordinary empty ite
 still wait for inputs, and files outside those admitted columns do not expand
 scope. ZIP replacement or later email arrival changes the input revision and
 retains the normal live-source fences. Name/group/rollout gates are unchanged.
+
+A PDF in the Email column, such as a TaperedView `_Report.pdf`, is also read as a
+supplementary source and is part of the input revision, but a PDF alone does not
+make an item ready. The intake automation uploads a PDF printout of each email under
+the email's own name (`20261207-160629-<hash>.eml` and `.pdf`); a PDF whose name
+matches an `.eml`/`.msg` in the column is ignored so the email is not read twice.
+Generated AI Data, Matched Projects and specification PDFs are never inputs. Items
+`3416564109` and `3418486779` kept their survey report beside the ZIP; it states the
+U-value, gradient, product and strip/overlay choice, but was previously ignored.
+
+These source changes need no schema migration or pipeline-version change. On
+8 December, only those two of the 17 eligible items had an Email-column PDF that is
+not an email printout, so no other item's input revision changes. After deploying
+matching design/API/reconciliation/specification services, their next reconciliation
+requeues them under the new revision. Item `3412696683` has unchanged input; retry it
+explicitly:
+
+```powershell
+python -m backend.app.services.design_processing_reconciliation --item-id 3412696683 --retry-failed
+```
 
 Files-only extraction adds an application-authored `review:missing_client_email`
 source issue. Technical recommendations may come from readable files, but Company,

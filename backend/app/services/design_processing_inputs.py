@@ -13,6 +13,8 @@ from ..config import settings
 EMAIL_COLUMN_ID = "file_mkpbm883"
 SCALAR_COLUMN_IDS = frozenset({"date_mkpb23av", "hour_mkpbb3j1", "dropdown_mkpbafca"})
 SUPPORTED_EMAIL_EXTENSIONS = frozenset({".eml", ".msg"})
+# Published AI Data, Matched Projects and specification PDFs are outputs, never inputs.
+GENERATED_ARTIFACT_PREFIXES = ("project_performance_specification_details_", "ai_data_", "matched_project")
 
 
 class DesignProcessingInputError(RuntimeError):
@@ -65,7 +67,8 @@ class DesignProcessingTargetSnapshot:
         """A real email or an admitted ZIP can supply extraction inputs.
 
         Email absence remains visible separately for the reviewer. Arbitrary
-        supplementary files alone do not expand the ZIP-only admission policy.
+        supplementary files alone, including Email-column PDFs, do not expand
+        the ZIP-only admission policy.
         """
         return self.missing_email and not any(
             _is_email_column_zip(asset.filename, asset.file_extension)
@@ -109,6 +112,19 @@ def _is_email_column_zip(filename: Optional[str], file_extension: Optional[str])
     if filename_extension in SUPPORTED_EMAIL_EXTENSIONS:
         return False
     return filename_extension == ".zip" or (file_extension or "").strip().lower() in {"zip", ".zip"}
+
+
+def _is_email_column_pdf(filename: Optional[str], file_extension: Optional[str]) -> bool:
+    """A PDF beside the request, such as a TaperedView survey report, is supplementary evidence."""
+    filename_extension = PurePath(filename or "").suffix.lower()
+    # The reader classifies PDFs by filename, so an extension-only hint would be skipped unread.
+    if filename_extension != ".pdf" or _is_email_column_zip(filename, file_extension):
+        return False
+    return not (filename or "").lower().startswith(GENERATED_ARTIFACT_PREFIXES)
+
+
+def _filename_stem(filename: Optional[str]) -> str:
+    return PurePath(filename or "").stem.casefold()
 
 
 def canonical_revision_bytes(assets: Sequence[DesignEmailAsset]) -> bytes:
@@ -223,6 +239,8 @@ def parse_design_processing_target(
     assets_by_id = _index_asset_metadata(item)
     email_assets: list[DesignEmailAsset] = []
     supplemental: list[DesignEmailAsset] = []
+    pdf_members: list[tuple[str, Mapping[str, Any], Optional[str]]] = []
+    unjoined_pdf_members: list[tuple[str, str]] = []
 
     for member in membership:
         asset_id = _required_decimal_id(
@@ -233,6 +251,9 @@ def parse_design_processing_target(
         if metadata is None:
             member_name = member.get("name")
             if isinstance(member_name, str) and PurePath(member_name).suffix:
+                if _is_email_column_pdf(member_name, None):
+                    unjoined_pdf_members.append((asset_id, member_name))
+                    continue
                 if not is_supported_email_asset(member_name, None) and not _is_email_column_zip(member_name, None):
                     continue
             raise DesignProcessingInputError(
@@ -242,6 +263,9 @@ def parse_design_processing_target(
         filename = _optional_string(metadata.get("name"))
         file_extension = _optional_string(metadata.get("file_extension"))
         is_zip = _is_email_column_zip(filename, file_extension)
+        if _is_email_column_pdf(filename, file_extension):
+            pdf_members.append((asset_id, metadata, filename))
+            continue
         if not is_zip and not is_supported_email_asset(filename, file_extension):
             continue
         asset = _parse_supported_asset(asset_id, metadata)
@@ -249,6 +273,15 @@ def parse_design_processing_target(
             supplemental.append(asset)
         else:
             email_assets.append(asset)
+
+    # The intake automation uploads a PDF printout of each email under the same
+    # name; reading it again would only duplicate the email as a second source.
+    email_stems = {_filename_stem(asset.filename) for asset in email_assets}
+    for asset_id, member_name in unjoined_pdf_members:
+        if _filename_stem(member_name) not in email_stems:
+            raise DesignProcessingInputError(f"Email asset {asset_id} is missing item asset metadata")
+    supplemental.extend(_parse_supported_asset(asset_id, metadata) for asset_id, metadata, filename in pdf_members
+                        if _filename_stem(filename) not in email_stems)
 
     email_assets.sort(key=lambda asset: (int(asset.asset_id), asset.filename))
     email_column_assets = (*email_assets, *supplemental)
@@ -266,7 +299,7 @@ def parse_design_processing_target(
             if metadata is None:
                 raise DesignProcessingInputError(f"Source asset {asset_id} metadata is unavailable")
             asset = _parse_supported_asset(asset_id, metadata)
-            if asset.filename.lower().startswith(("project_performance_specification_details_", "ai_data_", "matched_project")):
+            if asset.filename.lower().startswith(GENERATED_ARTIFACT_PREFIXES):
                 continue
             supplemental.append(asset)
             seen.add(asset_id)

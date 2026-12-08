@@ -37,7 +37,8 @@ SOURCE_REVIEW_DETAILS = {
         "File upload dates are not client request dates."
     ),
     OVERSIZED_ARCHIVE_REVIEW_STATUS: (
-        "Not extracted. The ZIP or a nested ZIP exceeds the 40 MiB processing limit. Download and review the original ZIP "
+        "Not extracted. The ZIP or a nested ZIP exceeds the 40 MiB processing limit, or its nested ZIPs exceed "
+        "512 MiB. Download and review the original ZIP "
         "manually, record any necessary corrections, or provide smaller files. The ZIP contents were not used."
     ),
     PROVIDER_RECITATION_REVIEW_STATUS: (

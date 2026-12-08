@@ -369,20 +369,70 @@ def test_archive_member_document_limit_remains_a_processing_failure(monkeypatch)
 
 
 @pytest.mark.parametrize("oversized_document", [False, True])
-def test_nested_oversized_zip_is_reviewable_but_cannot_hide_an_oversized_document(monkeypatch, oversized_document):
+def test_nested_oversized_zip_is_reviewed_alone_but_cannot_hide_an_oversized_document(monkeypatch, oversized_document):
     nested = archive_bytes([("private.txt", b"x" * 5000)], compression=ZIP_STORED)
-    entries = [("nested.zip", nested)]
+    entries = [("nested.zip", nested), ("summary.txt", b"Roof B")]
     if oversized_document:
         entries.append(("large.pdf", b"p" * 3000))
     content = archive_bytes(entries)
     assert len(content) <= 1024 < len(nested)
     monkeypatch.setattr(sources, "MAX_SOURCE_BYTES", 1024)
+    original_open = ZipFile.open
+    opened = []
+
+    def guarded_open(archive, entry, *args, **kwargs):
+        name = getattr(entry, "filename", entry)
+        assert name != "private.txt", "An oversized nested archive must be classified before reading its members"
+        opened.append(name)
+        return original_open(archive, entry, *args, **kwargs)
+
+    monkeypatch.setattr(ZipFile, "open", guarded_open)
+    records = sources.extract_source_records(content, "request.zip", None, source_id="source:1")
+    if oversized_document:
+        record, = records
+        assert record["status"] == "failed:SourceDocumentError" and opened == []
+        assert record["error"]["code"] == "archive_member_size_limit" and record["text"] == ""
+    else:
+        root, review, summary = records
+        assert root["status"] == "expanded:archive" and summary["text"] == "Roof B"
+        assert review["status"] == REVIEW_STATUS and review["error"]["code"] == "source_size_limit"
+        assert review["contentSha256"] == hashlib.sha256(nested).hexdigest() and review["text"] == ""
+        assert review["parentSourceId"] == root["sourceId"]
+
+
+@pytest.mark.parametrize("slack,expanded", [(0, True), (-1, False)])
+def test_nested_zip_over_limit_is_read_when_only_its_mesh_exceeds_it(tmp_path, monkeypatch, slack, expanded):
+    # Render job 4fd96d99 (item 3412696683): a 185 MiB ZIP of four nested TaperedView ZIPs
+    # (35-65 MiB, mostly compressed OBJ mesh) was referred unread, so nothing could be extracted.
+    nested = archive_bytes([("Scan_1/roof_scan.obj", random.Random(0).randbytes(4000)),
+                            ("project_summary.txt", b"Target U-value: 0.15")])
+    with ZipFile(io.BytesIO(nested)) as archive:
+        mesh_bytes = archive.getinfo("Scan_1/roof_scan.obj").compress_size
+    content = archive_bytes([("Site/Part_1_TaperedView.zip", nested)], compression=ZIP_STORED)
+    path = tmp_path / "Site_TaperedView.zip"
+    path.write_bytes(content)
+    monkeypatch.setattr(sources, "MAX_SOURCE_BYTES", len(nested) - mesh_bytes + slack)
+
+    root, part, *members = sources.archive_file_records(path, path.name, None, source_id="asset:2")
+    assert root["status"] == "expanded:archive" and part["parentSourceId"] == root["sourceId"]
+    assert part["contentSha256"] == hashlib.sha256(nested).hexdigest()
+    if expanded:
+        assert part["status"] == "expanded:archive"
+        assert [member["status"] for member in members] == ["review:unsupported_archive_member", "read"]
+        assert members[1]["text"] == "Target U-value: 0.15"
+    else:
+        assert part["status"] == REVIEW_STATUS and members == []
+
+
+def test_nested_zips_beyond_the_unpacking_allowance_are_referred_before_any_member_is_read(monkeypatch):
+    nested = archive_bytes([("private.txt", b"PRIVATE UNREAD NESTED CONTENT")])
+    content = archive_bytes([("Part_1.zip", nested), ("summary.txt", b"Roof B")])
+    monkeypatch.setattr(sources, "MAX_NESTED_ARCHIVE_BYTES", len(nested) - 1)
 
     def unexpected(*args, **kwargs):
-        pytest.fail("An oversized nested archive must be classified before opening any member")
+        pytest.fail("No member may be read once the nested-archive allowance is exceeded")
 
     monkeypatch.setattr(ZipFile, "open", unexpected)
-    record, = sources.extract_source_records(content, "request.zip", None, source_id="source:1")
-    assert record["status"] == ("failed:SourceDocumentError" if oversized_document else REVIEW_STATUS)
-    assert record["error"]["code"] == "archive_member_size_limit"
-    assert record["text"] == ""
+    record, = sources.extract_source_records(content, "Site_TaperedView.zip", None, source_id="asset:2")
+    assert record["status"] == REVIEW_STATUS and record["status"] in COMPLETE_SOURCE_STATUSES
+    assert record["error"]["code"] == "nested_archive_limit" and record["text"] == ""

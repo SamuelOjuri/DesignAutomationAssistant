@@ -11,7 +11,8 @@ import hashlib
 from html.parser import HTMLParser
 import io
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import re
 import tempfile
 from zipfile import BadZipFile, ZipFile
 import zlib
@@ -26,7 +27,7 @@ from ..specification_semantics import (
     ANIMATED_IMAGE_SKIP_STATUS, ARCHIVE_EXPANDED_STATUS, ARCHIVE_MEMBER_REVIEW_STATUS,
     COMPLETE_SOURCE_STATUSES, DOCX_EXPANDED_STATUS, DWG_SKIP_STATUS,
     ENCRYPTED_PDF_SKIP_STATUS, OVERSIZED_ARCHIVE_REVIEW_STATUS,
-    PROVIDER_RECITATION_REVIEW_STATUS, UNSUPPORTED_SOURCE_SKIP_STATUS,
+    PROVIDER_RECITATION_REVIEW_STATUS, SURVEY_DATA_SKIP_STATUS, UNSUPPORTED_SOURCE_SKIP_STATUS,
 )
 from ..specification_image_text import literal_image_regions
 from ..source_text import clean_source_text
@@ -37,6 +38,9 @@ from .native_pdf_text import MAX_PDF_PAGES, native_pdf_text
 logger = logging.getLogger(__name__)
 MAX_SOURCE_BYTES = 40 * 1024 * 1024
 MAX_ARCHIVE_EXPANDED_BYTES = 100 * 1024 * 1024
+# Nested ZIPs are streamed to a private temporary file and judged on their own
+# processed bytes. This bounds the total container bytes unpacked per archive.
+MAX_NESTED_ARCHIVE_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 200
 MAX_ARCHIVE_DEPTH = 3
 MAX_CONTEXT_CHARS = 500_000
@@ -44,21 +48,26 @@ MAX_CONTEXT_CHARS = 500_000
 # cell, chunk and extracted-text limits still bound the total work.
 MAX_DESIGN_WORKSHEETS = 40
 # Rejections of the downloaded bytes themselves recur on every attempt; only a
-# replacement source (a new input revision) can change them. Model-dependent
+# replacement source (a new input revision) can change them. This includes text
+# limits on text read directly from the bytes (plain_text_limit). Model-dependent
 # outcomes such as no_readable_text and transcribed-text limits stay retryable.
 PERMANENT_SOURCE_ERROR_CODES = frozenset({
     "source_size_limit", "workbook_incomplete", "unreadable_pdf", "pdf_parser_limit", "unreadable_archive",
     "empty_archive", "encrypted_archive", "archive_depth_limit", "archive_member_limit",
     "archive_member_size_limit", "archive_expansion_limit",
+    "plain_text_limit", "archive_plain_text_limit",
     "email_size_limit", "email_depth_limit", "email_message_limit", "email_expansion_limit",
     "email_attachment_limit", "email_part_limit", "email_text_limit", "unreadable_attached_email",
     "unnamed_email_attachment", "invalid_docx_drawing", "unsupported_docx_drawing",
 })
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+# Text read without model transcription; its length is fixed by the source bytes.
+PLAIN_TEXT_EXTENSIONS = frozenset({".txt", ".csv", ".tsv", ".json", ".xml", ".html", ".htm"})
 DOCUMENT_EXTENSIONS = frozenset({
-    ".pdf", ".docx", ".txt", ".csv", ".tsv", ".json", ".xml", ".html", ".htm", ".eml", ".msg",
-    *IMAGE_EXTENSIONS,
+    ".pdf", ".docx", ".eml", ".msg", *PLAIN_TEXT_EXTENSIONS, *IMAGE_EXTENSIONS,
 })
+_SURVEY_DATA_NAME = re.compile(r"height_grid_\d+mm\.csv|fall_survey(?:_points)?\.(?:json|csv)", re.IGNORECASE)
+_SURVEY_SCAN_FOLDER = re.compile(r"scan_\d+", re.IGNORECASE)
 
 
 class AnimatedImageSkipped(Exception):
@@ -71,6 +80,10 @@ class DwgSkipped(Exception):
 
 class EncryptedPdfSkipped(Exception):
     """Encrypted PDFs are audited but intentionally excluded from extraction."""
+
+
+class SurveyDataSkipped(Exception):
+    """TaperedView height-grid/fall-survey measurements are audited but not transcribed."""
 
 
 class SourceDocumentError(ValueError):
@@ -106,15 +119,17 @@ def _is_zip(filename, file_extension):
 
 
 def _processed_archive_bytes(path, size):
-    """ZIP bytes the reader processes: all except compressed OBJ/MTL members.
+    """ZIP bytes the reader processes: all except compressed OBJ/MTL and nested ZIP members.
 
     Those TaperedView mesh/material members are recorded from the central
     directory and never expanded, so they do not count against the size limit.
+    Nested ZIPs are judged on their own processed bytes when they are reached.
     """
     try:
         with ZipFile(path) as archive:
             unexpanded = sum(entry.compress_size for entry in archive.infolist()
-                             if not entry.is_dir() and _archive_member_metadata_only(entry.filename))
+                             if not entry.is_dir() and (_archive_member_metadata_only(entry.filename)
+                                                        or _is_nested_archive(entry.filename)))
     except (BadZipFile, OSError, RuntimeError, NotImplementedError, ValueError):
         return size  # An unreadable directory remains an unopened review referral.
     return size - unexpanded
@@ -136,6 +151,14 @@ def archive_file_records(path, filename, extractor, *, source_id, file_extension
     path = Path(path)
     if path.stat().st_size <= MAX_SOURCE_BYTES:
         return None
+    return _path_archive_records(path, filename, extractor, source_id=source_id, on_source=on_source,
+                                 expected_sha256=expected_sha256, expected_size=expected_size)
+
+
+def _path_archive_records(path, filename, extractor, *, source_id, observed_at=None, budget=None, depth=0,
+                          on_source=None, email_budget=None, email_depth=0, nested=False,
+                          expected_sha256=None, expected_size=None):
+    """Read a ZIP from a file, judged on the bytes its reader would process."""
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as source:
@@ -148,16 +171,26 @@ def archive_file_records(path, filename, extractor, *, source_id, file_extension
     record = {
         "sourceId": source_id, "filename": filename, "sourceType": "attachment",
         "contentSha256": digest.hexdigest(), "sizeBytes": size,
-        "observedAt": None, "status": "read", "text": "",
+        "observedAt": observed_at, "status": "read", "text": "",
     }
     records = [record]
-    if _processed_archive_bytes(path, size) > MAX_SOURCE_BYTES:
+    processed = _processed_archive_bytes(path, size)
+    if processed > MAX_SOURCE_BYTES:
         _mark_archive_review(record, _oversized_archive_error())
     else:
-        from .email_extraction import _EmailBudget
+        if budget is None:
+            budget = _ArchiveBudget()
+        if email_budget is None:
+            from .email_extraction import _EmailBudget
+            email_budget = _EmailBudget()
         try:
-            _extract_archive(path, filename, extractor, source_id, None, _ArchiveBudget(), 0, records,
-                             on_source, archive_sha256=record["contentSha256"], email_budget=_EmailBudget())
+            if nested:
+                # Like an in-memory nested ZIP, its container shares the expansion
+                # budget, but compressed mesh inside it does not.
+                budget.expand(processed)
+            _extract_archive(path, filename, extractor, source_id, observed_at, budget, depth, records,
+                             on_source, archive_sha256=record["contentSha256"], email_budget=email_budget,
+                             email_depth=email_depth)
             record["status"] = ARCHIVE_EXPANDED_STATUS
         except OversizedArchiveReview as exc:
             _mark_archive_review(record, exc)
@@ -171,9 +204,30 @@ def archive_file_records(path, filename, extractor, *, source_id, file_extension
     return records
 
 
+def _spill_archive_member(archive, entry, path):
+    """Stream one ZIP member to a private file in bounded chunks."""
+    size = 0
+    with archive.open(entry) as member, path.open("wb") as output:
+        for chunk in iter(lambda: member.read(1024 * 1024), b""):
+            size += len(chunk)
+            if size > entry.file_size:
+                break
+            output.write(chunk)
+    if size != entry.file_size:
+        raise SourceDocumentError("archive_member_size_limit",
+                                  "ZIP member has an invalid or excessive expanded size; supply a valid, smaller archive.")
+
+
 class UnsupportedSourceFormat(SourceDocumentError):
     def __init__(self):
         super().__init__("unsupported_source_format", "Unsupported source format; skipped during extraction.")
+
+
+def _is_survey_data(filename):
+    # TaperedView exports one folder per scan (for example R2/Scan_1/height_grid_150mm.csv).
+    # Jobs 1cc9fdee and a476415e failed on these grids alone: 0.4-1.7M characters each.
+    path = PurePosixPath(str(filename).replace("\\", "/"))
+    return bool(_SURVEY_DATA_NAME.fullmatch(path.name) and _SURVEY_SCAN_FOLDER.fullmatch(path.parent.name))
 
 
 def _document_skip_status(filename):
@@ -182,11 +236,21 @@ def _document_skip_status(filename):
         return DWG_SKIP_STATUS
     if suffix not in DOCUMENT_EXTENSIONS and not is_spreadsheet(filename):
         return UNSUPPORTED_SOURCE_SKIP_STATUS
+    if _is_survey_data(filename):
+        return SURVEY_DATA_SKIP_STATUS
     return None
 
 
+def _is_nested_archive(filename):
+    return Path(filename).suffix.lower() == ".zip"
+
+
 def _archive_member_skip_status(filename):
-    return None if Path(filename).suffix.lower() == ".zip" else _document_skip_status(filename)
+    return None if _is_nested_archive(filename) else _document_skip_status(filename)
+
+
+def _plain_text_source(filename):
+    return Path(filename).suffix.lower() in PLAIN_TEXT_EXTENSIONS or is_spreadsheet(filename)
 
 
 def _archive_member_metadata_only(filename):
@@ -360,6 +424,8 @@ def extract_document(content: bytes, filename: str, extractor, *, extraction_met
         raise DwgSkipped("DWG drawings are excluded from extraction")
     if skip_status == UNSUPPORTED_SOURCE_SKIP_STATUS:
         raise UnsupportedSourceFormat()
+    if skip_status == SURVEY_DATA_SKIP_STATUS:
+        raise SurveyDataSkipped("TaperedView survey measurements are excluded from extraction")
     if len(content) > MAX_SOURCE_BYTES:
         raise SourceDocumentError("source_size_limit", "Source exceeds the 40 MiB extraction size limit; supply a smaller document.")
     if is_spreadsheet(filename):
@@ -408,16 +474,18 @@ def extract_document(content: bytes, filename: str, extractor, *, extraction_met
         text = html_text(content)
     else:
         raise UnsupportedSourceFormat()
-    return _checked_document_text(text)
+    return _checked_document_text(text, plain=_plain_text_source(filename))
 
 
-def _checked_document_text(text):
+def _checked_document_text(text, *, plain=False):
     if not isinstance(text, str) or not text.strip() or text.lstrip().lower().startswith((
         "error processing", "unable to process", "unsupported image format",
     )):
         raise SourceDocumentError("no_readable_text", "Document extraction returned no readable text; review the source or retry transcription.")
     if len(text) > MAX_CONTEXT_CHARS:
-        raise SourceDocumentError("source_text_limit", "Source exceeds the extracted text limit; split the source document.")
+        # Directly read text recurs for unchanged bytes; a transcription may differ on retry.
+        raise SourceDocumentError("plain_text_limit" if plain else "source_text_limit",
+                                  "Source exceeds the extracted text limit; split the source document.")
     return clean_source_text(text)
 
 
@@ -425,7 +493,9 @@ def _checked_document_text(text):
 class _ArchiveBudget:
     members: int = 0
     expanded_bytes: int = 0
+    nested_archive_bytes: int = 0
     text_chars: int = 0
+    plain_text_chars: int = 0
 
     def add_members(self, count):
         self.members += count
@@ -437,10 +507,26 @@ class _ArchiveBudget:
         if self.expanded_bytes > MAX_ARCHIVE_EXPANDED_BYTES:
             raise SourceDocumentError("archive_expansion_limit", "ZIP exceeds the 100 MiB total expansion limit including nested archives; split the archive.")
 
-    def add_text(self, text):
+    def unpack_nested(self, size):
+        self.nested_archive_bytes += size
+        if self.nested_archive_bytes > MAX_NESTED_ARCHIVE_BYTES:
+            # Like an oversized ZIP, this is a size policy for manual review, not a read failure.
+            raise OversizedArchiveReview("nested_archive_limit",
+                "Nested ZIPs exceed the 512 MiB total unpacking limit and were not extracted. "
+                "Review the original ZIP manually and record necessary specification corrections, "
+                "or supply smaller files for processing.")
+
+    def add_text(self, text, *, plain=False):
         self.text_chars += len(text)
+        if plain:
+            self.plain_text_chars += len(text)
+        self.check_text()
+
+    def check_text(self):
         if self.text_chars > MAX_CONTEXT_CHARS:
-            raise SourceDocumentError("archive_text_limit", "ZIP document text exceeds the extraction context limit; split the archive.")
+            # Only directly read text exceeding the budget on its own recurs on retry.
+            code = "archive_plain_text_limit" if self.plain_text_chars > MAX_CONTEXT_CHARS else "archive_text_limit"
+            raise SourceDocumentError(code, "ZIP document text exceeds the extraction context limit; split the archive.")
 
 
 def _extract_docx_drawings(content, extractor, parent, *, archive_budget=None, email_budget=None, on_source=None):
@@ -460,9 +546,9 @@ def _extract_docx_drawings(content, extractor, parent, *, archive_budget=None, e
     if drawings and not text.strip():
         parent["status"] = DOCX_EXPANDED_STATUS
     else:
-        parent["text"] = _checked_document_text(text)
+        parent["text"] = _checked_document_text(text, plain=True)
     if archive_budget is not None:
-        archive_budget.add_text(parent["text"])
+        archive_budget.add_text(parent["text"], plain=True)
 
     children = []
     source_id = parent["sourceId"]
@@ -523,7 +609,7 @@ def extract_source_records(content, filename, extractor, *, source_id, observed_
         else:
             text = extract_document(content, filename, extractor, extraction_metadata=record)
             if _archive_budget is not None:
-                _archive_budget.add_text(text)
+                _archive_budget.add_text(text, plain=_plain_text_source(filename))
             record["text"] = text
             if Path(filename).suffix.lower() in IMAGE_EXTENSIONS:
                 record["imageTextRegions"] = literal_image_regions(text)
@@ -531,6 +617,8 @@ def extract_source_records(content, filename, extractor, *, source_id, observed_
         record["status"] = ANIMATED_IMAGE_SKIP_STATUS
     except DwgSkipped:
         record["status"] = DWG_SKIP_STATUS
+    except SurveyDataSkipped:
+        record["status"] = SURVEY_DATA_SKIP_STATUS
     except UnsupportedSourceFormat:
         record["status"] = UNSUPPORTED_SOURCE_SKIP_STATUS
     except EncryptedPdfSkipped:
@@ -551,7 +639,7 @@ def extract_source_records(content, filename, extractor, *, source_id, observed_
 def _extract_archive(content, filename, extractor, source_id, observed_at, budget, depth, records,
                      on_source=None, *, archive_sha256, email_budget=None, email_depth=0):
     if isinstance(content, Path):
-        archive_source = content  # archive_file_records admitted it on its processed bytes.
+        archive_source = content  # _path_archive_records admitted it on its processed bytes.
     elif len(content) > MAX_SOURCE_BYTES:
         raise _oversized_archive_error()
     else:
@@ -565,19 +653,19 @@ def _extract_archive(content, filename, extractor, source_id, observed_at, budge
             files = [entry for entry in entries if not entry.is_dir()]
             if not files:
                 raise SourceDocumentError("empty_archive", "ZIP contains no documents; supply an archive with readable documents.")
+            # Nested ZIPs are judged on their own processed bytes when reached.
             oversized = [entry for entry in files if entry.file_size > MAX_SOURCE_BYTES
-                         and _archive_member_skip_status(entry.filename) is None]
+                         and _archive_member_skip_status(entry.filename) is None
+                         and not _is_nested_archive(entry.filename)]
             if oversized:
-                if all(Path(entry.filename).suffix.lower() == ".zip" for entry in oversized):
-                    raise OversizedArchiveReview("archive_member_size_limit",
-                        "ZIP contains a nested ZIP exceeding the 40 MiB processing limit and was not extracted. "
-                        "Review the original ZIP manually and record necessary specification corrections, "
-                        "or supply smaller files for processing.")
                 raise SourceDocumentError("archive_member_size_limit", "ZIP contains a supported file exceeding the 40 MiB source size limit; supply smaller documents.")
             # Only OBJ/MTL entries below stay compressed and therefore incur no
             # expansion work. All other members, including ordinary unsupported
             # formats, still count against the unchanged shared byte allowance.
-            budget.expand(sum(entry.file_size for entry in files if not _archive_member_metadata_only(entry.filename)))
+            # A nested ZIP counts its own processed bytes once it is unpacked.
+            budget.expand(sum(entry.file_size for entry in files if not _archive_member_metadata_only(entry.filename)
+                              and not _is_nested_archive(entry.filename)))
+            budget.unpack_nested(sum(entry.file_size for entry in files if _is_nested_archive(entry.filename)))
             if any(entry.flag_bits & 1 for entry in files):
                 raise SourceDocumentError("encrypted_archive", "ZIP contains encrypted files; supply an unencrypted archive.")
             if on_source is not None:
@@ -606,27 +694,40 @@ def _extract_archive(content, filename, extractor, source_id, observed_at, budge
                     if on_source is not None:
                         on_source(record)
                     continue
-                # Read by ZipInfo, not name: duplicate filenames remain separate
-                # evidence sources. Skipped formats are read only for their audit
-                # hash, bounded by the existing total archive expansion budget.
-                # Their size must not block readable documents in the archive.
-                read_limit = (MAX_SOURCE_BYTES if _archive_member_skip_status(entry.filename) is None
-                              else MAX_ARCHIVE_EXPANDED_BYTES)
-                with archive.open(entry) as member:
-                    member_content = member.read(read_limit + 1)
-                if len(member_content) > read_limit or len(member_content) != entry.file_size:
-                    raise SourceDocumentError("archive_member_size_limit", "ZIP member has an invalid or excessive expanded size; supply a valid, smaller archive.")
-                children = extract_source_records(
-                    member_content, f"{filename}!/{entry.filename}", extractor,
-                    source_id=f"{source_id}:member:{index}", observed_at=observed_at,
-                    _archive_budget=budget, _archive_depth=depth + 1,
-                    _email_budget=email_budget, _email_depth=email_depth,
-                    on_source=on_source,
-                )
+                member_filename = f"{filename}!/{entry.filename}"
+                member_source_id = f"{source_id}:member:{index}"
+                if _is_nested_archive(entry.filename):
+                    # Stream to a private file (never the archive path) so a nested
+                    # TaperedView ZIP can be judged without its compressed mesh.
+                    with tempfile.TemporaryDirectory(prefix="design-zip-") as directory:
+                        nested = Path(directory) / "nested.zip"
+                        _spill_archive_member(archive, entry, nested)
+                        children = _path_archive_records(
+                            nested, member_filename, extractor, source_id=member_source_id,
+                            observed_at=observed_at, budget=budget, depth=depth + 1, on_source=on_source,
+                            email_budget=email_budget, email_depth=email_depth, nested=True,
+                        )
+                else:
+                    # Read by ZipInfo, not name: duplicate filenames remain separate
+                    # evidence sources. Skipped formats are read only for their audit
+                    # hash, bounded by the existing total archive expansion budget.
+                    # Their size must not block readable documents in the archive.
+                    read_limit = (MAX_SOURCE_BYTES if _archive_member_skip_status(entry.filename) is None
+                                  else MAX_ARCHIVE_EXPANDED_BYTES)
+                    with archive.open(entry) as member:
+                        member_content = member.read(read_limit + 1)
+                    if len(member_content) > read_limit or len(member_content) != entry.file_size:
+                        raise SourceDocumentError("archive_member_size_limit", "ZIP member has an invalid or excessive expanded size; supply a valid, smaller archive.")
+                    children = extract_source_records(
+                        member_content, member_filename, extractor,
+                        source_id=member_source_id, observed_at=observed_at,
+                        _archive_budget=budget, _archive_depth=depth + 1,
+                        _email_budget=email_budget, _email_depth=email_depth,
+                        on_source=on_source,
+                    )
                 children[0]["parentSourceId"] = source_id
                 records.extend(children)
-                if budget.text_chars > MAX_CONTEXT_CHARS:
-                    raise SourceDocumentError("archive_text_limit", "ZIP document text exceeds the extraction context limit; split the archive.")
+                budget.check_text()
     except (BadZipFile, RuntimeError, NotImplementedError, zlib.error):
         raise SourceDocumentError("unreadable_archive", "ZIP is corrupt, encrypted, or uses unsupported compression; supply a readable ZIP archive.") from None
 

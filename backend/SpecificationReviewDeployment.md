@@ -190,17 +190,21 @@ The Gemini command makes no model request unless `--live` is added; optional
 
 The source diagnostic must report eight passing checks, including native text-only
 PDF reading without a model and same-Email-column ZIP intake. ZIP files uploaded beside `.eml`/`.msg` files in the Email column are
-now included automatically as supplementary extraction sources. An email remains
+now included automatically as supplementary extraction sources, as are standalone
+PDFs such as TaperedView survey reports (but not the intake automation's PDF printout
+of an email, named like the `.eml`/`.msg`). An email remains
 required; other standalone Email-column file types remain ignored. No
 `DESIGN_PROCESSING_SOURCE_FILE_COLUMN_IDS` entry is needed for these ZIPs, and the
 Email column must remain excluded from that setting. Source files, ZIP archives
 and their readable members have a 40 MiB limit; the 100 MiB expanded-archive, 200-entry and
 three-level nesting bounds remain. Unsupported formats are recorded as
-`skipped:unsupported_format` and supply no evidence. Supported documents that
+`skipped:unsupported_format` and supply no evidence. TaperedView scan height grids
+and fall surveys are recorded as `skipped:survey_data`. Supported documents that
 fail to read still block incomplete extraction. Design workbooks also accept
 40 MiB; search ingestion retains its separate 20 MiB workbook limit. Confirm
-diagnostic fields `max_source_mib: 40` and
-`unsupported_format_status: skipped:unsupported_format`. Confirm native PDF,
+diagnostic fields `max_source_mib: 40`,
+`unsupported_format_status: skipped:unsupported_format` and
+`survey_data_status: skipped:survey_data`. Confirm native PDF,
 transcription cache/TTL and shared-budget runtime fields match the intended
 configuration; the synthetic probe itself does not query cache/admission tables.
 
