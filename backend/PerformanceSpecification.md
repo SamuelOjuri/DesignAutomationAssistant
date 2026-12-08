@@ -70,7 +70,21 @@ inputs (`invariant=1` on the document template).
 recheck (`PERFORMANCE_SPECIFICATION_RECHECK_SECONDS`, default one hour); the translation
 cache still hits, so no model calls are made. Landing Zone items upload automatically;
 active-group items prepare a draft for **Update Published PDF**, keeping the current
-publication. Parked `needs_review` items and Completed Folder items are not refreshed.
+publication. To republish active-group items without reviewer clicks, run the audited
+operator command from the repository root in the deployment environment:
+
+```bash
+python -m backend.app.services.specification_layout_refresh --dry-run
+python -m backend.app.services.specification_layout_refresh   # queues layout re-renders
+python -m backend.app.services.specification_layout_refresh   # ~1 minute later: requests publication
+```
+
+It acts only on the revision that re-renders each published PDF's exact content (same
+review metadata and model version) in the current layout: `render_queued`, then
+`requested` (an operator `publish` review event), then `current`. `--item-id` limits it
+to listed items. Drafts with changed content report `content_changed` and stay with
+reviewers; `busy` means the worker is processing the item, so rerun later.
+Parked `needs_review` items and Completed Folder items are not refreshed.
 A re-render whose review metadata and model version match the approved artifact keeps its
 completion: a draft leaves the approval on the still-current PDF, and publishing it creates
 a new approval row for the new revision with the original reviewer and time, recorded as an

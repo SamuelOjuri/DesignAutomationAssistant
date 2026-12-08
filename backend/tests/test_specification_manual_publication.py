@@ -11,6 +11,7 @@ from backend.app.config import settings
 from backend.app.models import (PerformanceSpecificationReviewEvent, DesignProcessingReconciliationCheck,
     PerformanceSpecificationReview, PerformanceSpecificationApproval)
 from backend.app.services import performance_specification as worker
+from backend.app.services import specification_layout_refresh as layout_refresh
 from backend.app.services import specification_review as reviews
 from backend.app.services import specification_review_workspace as workspace
 from backend.app.services.specification_policy import eligible_specification_group_ids
@@ -361,3 +362,57 @@ def test_layout_only_rerender_carries_completion_to_the_new_pdf(review_case, mon
     events = case.db.query(PerformanceSpecificationReviewEvent).filter_by(board_id=BOARD, item_id=ITEM)
     assert events.filter_by(command_type="approval_carried_forward").count() == 1
     assert events.filter_by(command_type="approval_invalidated").count() == 0
+
+
+def refresh_layouts(case, **options):
+    return [result["outcome"] for result in
+            layout_refresh.refresh_published_layouts(case.db, operator_id="ops", **options)]
+
+
+def test_layout_refresh_command_republishes_active_pdf_once_and_keeps_completion(review_case, monkeypatch):
+    case = review_case
+    _save(case, {label: {"operation": "specify_blank"} for label in FIELD_NAMES},
+        selections={"selected_request_type": "new_enquiry"})
+    _, artifact = _publish(case)
+    payload = open_review(case)
+    source = ReviewSourceSnapshot.model_validate(artifact.source_json["reviewSource"])
+    case.db.commit()
+    reviews.approve_review(case.db, board_id=BOARD, item_id=ITEM, actor=ACTOR,
+        command=reviews.ApproveReview(**command(payload).model_dump()), source=source)
+    move(case, "topics")
+    uploads, model_calls = len(case.gateway.uploads), len(case.calls)
+    assert refresh_layouts(case) == ["current"]
+    monkeypatch.setattr(worker, "LAYOUT_VERSION", "test-layout-next")
+    assert refresh_layouts(case, dry_run=True) == ["would_queue_render"]
+    assert refresh_layouts(case) == ["render_queued"]
+    assert refresh_layouts(case) == ["busy"]
+    assert execute(case) == ["rendered"]
+    assert len(case.gateway.uploads) == uploads
+    assert refresh_layouts(case, dry_run=True) == ["would_request"]
+    assert current(case).requested_publication_revision is None
+    assert refresh_layouts(case) == ["requested"]
+    assert execute(case) == ["published"]
+    assert len(case.gateway.uploads) == uploads + 1 and len(case.calls) == model_calls
+    assert current(case).current_revision != artifact.revision
+    assert refresh_layouts(case) == ["current"]
+    assert open_review(case)["status"] == "complete"
+    request = case.db.query(PerformanceSpecificationReviewEvent).filter_by(
+        board_id=BOARD, item_id=ITEM, command_type="publish", actor_app_user_id="operator:ops").one()
+    assert current(case).current_revision in request.explanation
+
+
+def test_layout_refresh_command_leaves_changed_content_to_reviewers(review_case, monkeypatch):
+    case = review_case
+    specification, _ = _publish(case)
+    published, uploads = specification.current_revision, len(case.gateway.uploads)
+    move(case, "topics")
+    monkeypatch.setattr(worker, "LAYOUT_VERSION", "test-layout-next")
+    _save(case, {"Decking": {"operation": "specify_value", "display_value": "Reviewer deck"}})
+    assert refresh_layouts(case) == ["busy"]
+    assert execute(case) == ["rendered"]
+    # The saved correction produced a draft with new content, which only a reviewer may publish.
+    assert refresh_layouts(case) == ["content_changed"]
+    assert current(case).current_revision == published
+    assert current(case).requested_publication_revision is None
+    assert len(case.gateway.uploads) == uploads
+    assert open_review(case)["status"] == "ready_to_publish"

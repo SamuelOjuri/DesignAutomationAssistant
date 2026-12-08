@@ -10,6 +10,7 @@ publisher's lock order. No human decisions live in processing review_json.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Annotated
 import uuid
 
@@ -162,6 +163,61 @@ def request_publication(db, *, board_id, item_id, actor, command, source):
         return _event(db, review, command_type="publish", before=state, after=state, source=source,
             actor=actor, idempotency_key=command.idempotency_key, request_digest=request_digest,
             explanation=f"Requested PDF revision {artifact.revision}", changed=changed)
+
+
+def request_layout_republication(db, *, board_id, item_id, published_revision, layout_revision,
+                                 operator_id, dry_run=False):
+    """Republish the published PDF's exact content in the current PDF layout.
+
+    The operator counterpart of request_publication for a one-off layout refresh.
+    ``layout_revision`` digests the published artifact's review metadata and model
+    version with the current layout version. Without that draft, queue its rendering
+    ("render_queued"). Once the worker has prepared it, request its publication
+    ("requested"), like a reviewer's Update Published PDF. Drafts with any other
+    content are left for reviewers ("content_changed"). Returns an outcome string.
+    """
+    board_id, item_id = str(board_id), str(item_id)
+    _clean_session(db)
+    with db.begin():
+        spec, review = _locked_rows(db, board_id, item_id)
+        if spec.current_revision != published_revision:
+            return "superseded"
+        if spec.lease_token or spec.requested_generation != spec.completed_generation:
+            return "busy"
+        if spec.requested_publication_revision == layout_revision:
+            return "requested"
+        if spec.requested_publication_revision is not None:
+            return "reviewer_request_pending"
+        if spec.prepared_revision not in {None, published_revision, layout_revision}:
+            return "content_changed"
+        published = db.get(PerformanceSpecificationArtifact, (board_id, item_id, published_revision))
+        snapshot = (published.source_json or {}).get("reviewSource") if published is not None else None
+        if snapshot is None or published.status != "published":
+            return "needs_reviewer"
+        source = ReviewSourceSnapshot.model_validate(snapshot)
+        metadata = published.source_json.get("review")
+        if review is not None and metadata != build_review_artifact_metadata(review_state(review), source):
+            return "content_changed"
+        draft = (db.get(PerformanceSpecificationArtifact, (board_id, item_id, layout_revision))
+                 if spec.prepared_revision == layout_revision else None)
+        if draft is None:
+            if not dry_run:
+                _queue(spec)
+            return "would_queue_render" if dry_run else "render_queued"
+        if (draft.status not in {"rendered", "uploaded", "published"} or draft.model_version != published.model_version
+                or (draft.source_json or {}).get("review") != metadata):
+            return "content_changed"
+        if dry_run:
+            return "would_request"
+        _queue(spec)
+        spec.requested_publication_revision = layout_revision
+        if review is not None:
+            state = review_state(review)
+            _event(db, review, command_type="publish", before=state, after=state, source=source,
+                   actor=SimpleNamespace(app_user_id=f"operator:{operator_id}", monday_user_id=None),
+                   explanation=(f"Operator layout refresh requested PDF revision {layout_revision}, "
+                                f"re-rendering published revision {published_revision}"))
+        return "requested"
 
 
 def _result(review, *, changed, event_id=None):

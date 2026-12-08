@@ -601,6 +601,15 @@ def _source(db, claim, gateway):
     return record, source
 
 
+def publication_revision(review_metadata, model_version):
+    """One exact PDF: review state, CAD model and PDF layout.
+
+    The layout version republishes items once when the PDF design changes; the
+    translation cache still hits, and approvals carry forward to the re-render.
+    """
+    return digest({"review": review_metadata, "modelVersion": model_version, "layoutVersion": LAYOUT_VERSION})
+
+
 def _cached_translation(db, board_id, item_id, source, model_version):
     """Reuse validated CAD work across reviewer/provenance-only revisions."""
     artifact = db.query(PerformanceSpecificationArtifact).filter_by(
@@ -694,10 +703,7 @@ def execute_specification(db, claim, *, gateway, client, storage):
     try:
         record, source = _source(db, claim, gateway)
         model_version = f"{SPECIFICATION_VERSION}:{client.model}:thinking-{client.thinking_level}"
-        # The layout version republishes items once when the PDF design changes; the
-        # translation cache still hits, and approvals carry forward to the re-render.
-        revision = digest({"review": source["review"], "modelVersion": model_version,
-                           "layoutVersion": LAYOUT_VERSION})
+        revision = publication_revision(source["review"], model_version)
         if record.requested_publication_revision and record.requested_publication_revision != revision:
             record = _record(db, board_id, item_id).one()
             record.requested_publication_revision = None
