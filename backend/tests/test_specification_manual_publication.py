@@ -416,3 +416,24 @@ def test_layout_refresh_command_leaves_changed_content_to_reviewers(review_case,
     assert current(case).requested_publication_revision is None
     assert len(case.gateway.uploads) == uploads
     assert open_review(case)["status"] == "ready_to_publish"
+
+
+def test_layout_refresh_command_rerenders_stale_layout_drafts_of_a_readopted_pdf(review_case, monkeypatch):
+    case = review_case
+    specification, artifact = _publish(case)
+    uploads = len(case.gateway.uploads)
+    move(case, "topics")
+    monkeypatch.setattr(worker, "LAYOUT_VERSION", "test-layout-a")
+    assert run(case) == ["rendered"]
+    stale_draft = current(case).prepared_revision
+    # A superseded re-adoption leaves the current Monday PDF "uploaded" (Render item 3420736996).
+    artifact.status = "uploaded"
+    case.db.commit()
+    monkeypatch.setattr(worker, "LAYOUT_VERSION", "test-layout-b")
+    assert refresh_layouts(case) == ["render_queued"]
+    assert execute(case) == ["rendered"]
+    assert current(case).prepared_revision not in {stale_draft, specification.current_revision}
+    assert refresh_layouts(case) == ["requested"]
+    assert execute(case) == ["published"]
+    assert len(case.gateway.uploads) == uploads + 1
+    assert refresh_layouts(case) == ["current"]

@@ -188,24 +188,28 @@ def request_layout_republication(db, *, board_id, item_id, published_revision, l
             return "requested"
         if spec.requested_publication_revision is not None:
             return "reviewer_request_pending"
-        if spec.prepared_revision not in {None, published_revision, layout_revision}:
-            return "content_changed"
         published = db.get(PerformanceSpecificationArtifact, (board_id, item_id, published_revision))
         snapshot = (published.source_json or {}).get("reviewSource") if published is not None else None
-        if snapshot is None or published.status != "published":
+        # current_revision is only set on promotion; a later re-adoption of the same file
+        # that was superseded mid-run can leave it "uploaded" while it stays the Monday PDF.
+        if snapshot is None or published.status not in {"published", "uploaded"}:
             return "needs_reviewer"
-        source = ReviewSourceSnapshot.model_validate(snapshot)
         metadata = published.source_json.get("review")
+        prepared = (db.get(PerformanceSpecificationArtifact, (board_id, item_id, spec.prepared_revision))
+                    if spec.prepared_revision not in {None, published_revision} else None)
+        # A draft from an earlier layout version has the published content; only a
+        # draft with other review metadata or another model is a content change.
+        if prepared is not None and (prepared.model_version != published.model_version
+                                     or (prepared.source_json or {}).get("review") != metadata):
+            return "content_changed"
+        source = ReviewSourceSnapshot.model_validate(snapshot)
         if review is not None and metadata != build_review_artifact_metadata(review_state(review), source):
             return "content_changed"
-        draft = (db.get(PerformanceSpecificationArtifact, (board_id, item_id, layout_revision))
-                 if spec.prepared_revision == layout_revision else None)
-        if draft is None:
+        if spec.prepared_revision != layout_revision or prepared is None:
             if not dry_run:
                 _queue(spec)
             return "would_queue_render" if dry_run else "render_queued"
-        if (draft.status not in {"rendered", "uploaded", "published"} or draft.model_version != published.model_version
-                or (draft.source_json or {}).get("review") != metadata):
+        if prepared.status not in {"rendered", "uploaded", "published"}:
             return "content_changed"
         if dry_run:
             return "would_request"

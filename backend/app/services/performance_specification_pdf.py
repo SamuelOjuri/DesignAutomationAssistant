@@ -31,7 +31,7 @@ from .performance_specification_contract import (
 TITLE = "Project Performance Specification Details"
 # Part of each publication revision. Changing it republishes existing items once,
 # and their approvals carry forward (see retain_approval_for_layout_rerender).
-LAYOUT_VERSION = "specification-pdf-layout-v2"
+LAYOUT_VERSION = "specification-pdf-layout-v3"
 REVIEW_PREFIX = "Review required - "
 PLACEHOLDER_VALUES = frozenset({NOT_PROVIDED, "Not yet assigned"})
 # Contiguous runs of FIELD_NAMES. Fields always render in FIELD_NAMES order.
