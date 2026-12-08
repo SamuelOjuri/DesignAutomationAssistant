@@ -46,9 +46,9 @@ unverified evidence for review instead of failing (see *Final-attempt withholdin
 is optional and extracted only when explicitly stated in email content.
 
 **PDF layout** ([performance_specification_pdf.py](app/services/performance_specification_pdf.py)).
-A navy band shows the document title, the project (Drawing Title, else the holding item)
+The header shows the document title, the project (Drawing Title, else the holding item)
 and a summary of resolved Company, Contact and Date Received values, the item and the
-review version. Later pages repeat the project in a running header. A status banner
+review version, above a navy rule. Later pages repeat the project in a running header. A status banner
 summarises unresolved fields, source notes and CAD mapping issues (green **No unresolved
 fields** otherwise). Fields keep `FIELD_NAMES` order under the headings Drawing, Request
 details, Client, Thermal performance and Roof build-up, with bold labels, muted **Not

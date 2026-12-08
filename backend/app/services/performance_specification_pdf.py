@@ -58,7 +58,7 @@ _FONT_FILES = {FONT: "SourceSans3-Regular.ttf", SEMIBOLD: "SourceSans3-Semibold.
                ITALIC: "SourceSans3-It.ttf"}
 
 NAVY, INK, MUTED, PLACEHOLDER = "#17324D", "#1F2933", "#5F6F80", "#8795A3"
-BAND_LABEL_INK, BAND_META_INK, WHITE = "#A9BED3", "#D6E0EA", "#FFFFFF"
+HEADER_LABEL_INK = "#4F6D8C"
 ROW_RULE, SECTION_RULE = "#E1E6EC", "#B8C4D0"
 AMBER_INK, GREEN_INK = "#744500", "#1E5A38"
 AMBER = ("#FFF4DC", "#D99A1E")  # (fill, accent bar)
@@ -67,18 +67,19 @@ NEUTRAL = ("#F3F6F9", "#8DA2B8")
 
 EDGE = 18 * mm  # page edge to content, both sides
 FRAME_PADDING = 6  # SimpleDocTemplate's frame insets its content by 6pt
-INSET = 10  # text column inset from the content edge; band, card fills and rules span it
+INSET = 10  # text column inset from the content edge; card fills and rules span it
 ACCENT = 3
 TOP_MARGIN, BOTTOM_MARGIN = 12 * mm, 19 * mm
 RUNNING_HEADER_Y, RUNNING_RULE_Y = A4[1] - 8 * mm, A4[1] - 9.8 * mm
 FOOTER_RULE_Y, FOOTER_TEXT_Y = 12.5 * mm, 8.5 * mm
 
-BAND_LABEL = ParagraphStyle("SpecificationBandLabel", fontName=SEMIBOLD, fontSize=8.5, leading=11,
-                            textColor=HexColor(BAND_LABEL_INK), spaceAfter=2)
-BAND_TITLE = ParagraphStyle("SpecificationBandTitle", fontName=SEMIBOLD, fontSize=17, leading=20.5,
-                            textColor=HexColor(WHITE), spaceAfter=2)
-BAND_META = ParagraphStyle("SpecificationBandMeta", fontName=FONT, fontSize=9, leading=12,
-                           textColor=HexColor(BAND_META_INK))
+HEADER_LABEL = ParagraphStyle("SpecificationHeaderLabel", fontName=SEMIBOLD, fontSize=8.5, leading=11,
+                              textColor=HexColor(HEADER_LABEL_INK), leftIndent=INSET, rightIndent=INSET,
+                              spaceAfter=2)
+HEADER_TITLE = ParagraphStyle("SpecificationHeaderTitle", fontName=SEMIBOLD, fontSize=18, leading=21.5,
+                              textColor=HexColor(NAVY), leftIndent=INSET, rightIndent=INSET, spaceAfter=2)
+HEADER_META = ParagraphStyle("SpecificationHeaderMeta", fontName=FONT, fontSize=9, leading=12,
+                             textColor=HexColor(MUTED), leftIndent=INSET, rightIndent=INSET)
 SECTION = ParagraphStyle("SpecificationSection", fontName=SEMIBOLD, fontSize=10.5, leading=13,
                          textColor=HexColor(NAVY), leftIndent=INSET, rightIndent=INSET,
                          spaceBefore=7, spaceAfter=1, keepWithNext=1)
@@ -121,8 +122,8 @@ def render_performance_specification_pdf(
     request_notes = publication.request_notes if publication else []
     project = _project_title(values, reviews, item_id)
 
-    story = [_brand_band(project, _summary(values, reviews, item_id,
-                                           publication.review_version if publication else None))]
+    story = _brand_header(project, _summary(values, reviews, item_id,
+                                            publication.review_version if publication else None))
     story.append(_status_banner([label for label in FIELD_NAMES if label in reviews],
                                 len(source_reviews), len(mapping_issues), bool(request_notes)))
     if source_reviews:
@@ -245,16 +246,10 @@ def _summary(values, reviews, item_id, review_version):
     return " \u00b7 ".join(part for part in parts if part)
 
 
-def _brand_band(project, summary):
-    return Table([[[Paragraph(TITLE, BAND_LABEL), Paragraph(escape(project), BAND_TITLE),
-                    Paragraph(escape(summary), BAND_META)]]],
-                 colWidths=["*"], spaceAfter=5, style=TableStyle([
-                     ("BACKGROUND", (0, 0), (-1, -1), HexColor(NAVY)),
-                     ("LEFTPADDING", (0, 0), (-1, -1), INSET),
-                     ("RIGHTPADDING", (0, 0), (-1, -1), INSET),
-                     ("TOPPADDING", (0, 0), (-1, -1), 10),
-                     ("BOTTOMPADDING", (0, 0), (-1, -1), 10),
-                 ]))
+def _brand_header(project, summary):
+    return [Paragraph(TITLE, HEADER_LABEL), Paragraph(escape(project), HEADER_TITLE),
+            Paragraph(escape(summary), HEADER_META),
+            HRFlowable(width="100%", thickness=2, color=HexColor(NAVY), spaceBefore=7, spaceAfter=8)]
 
 
 def _status_banner(review_labels, source_count, mapping_count, has_notes):
