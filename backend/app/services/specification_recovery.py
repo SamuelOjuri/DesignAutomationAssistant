@@ -240,7 +240,8 @@ _PARENTHETICAL_U_VALUE_TARGET = re.compile(
 
 
 def repair_literal_u_value_citations(result, manifest):
-    """Restore a bare labelled target when the model copied the achieved value's unit."""
+    """Restore a bare labelled target when the model copied the achieved value's unit,
+    or omitted the requested role on an already-verified parenthetical target line."""
     sources = {source["sourceId"]: source for source in manifest}
     for index, old in enumerate(result.specification_evidence):
         if old.field != "Target U Value" or old.role != "requested":
@@ -263,6 +264,54 @@ def repair_literal_u_value_citations(result, manifest):
         result._evidence_repairs.append({
             "reason": "Verified literal parenthetical U-value target repair",
             "before": before, "after": after,
+            "contentSha256": source["contentSha256"],
+        })
+    if (missing(result.target_u_value)
+            or any(e.field == "Target U Value" and e.role in {"requested", "withdrawn"}
+                   for e in result.specification_evidence)):
+        return
+    scalar = _excerpt_normal(normalize_unit_spacing(result.target_u_value))
+    targets = set()
+    proposed = {}
+    for old in result.specification_evidence:
+        if old.field != "Target U Value" or old.role not in {"achieved", "baseline"}:
+            continue
+        source = sources.get(old.source_id)
+        if not source or source["status"] != "read" or not _source_contains_excerpt(source, old.snippet):
+            continue
+        match = _PARENTHETICAL_U_VALUE_TARGET.fullmatch(
+            _excerpt_normal(normalize_unit_spacing(old.snippet)),
+        )
+        if not match:
+            continue
+        targets.add(match["target"])
+        if scalar not in {match["target"], f"{match['target']} {match['unit']}"}:
+            continue
+        candidate = old.model_copy(update={"role": "requested", "value": match["target"], "supersedes": []})
+        if not _value_supported(candidate.model_dump()):
+            continue
+        key = (old.source_id, _excerpt_normal(old.snippet), _normal(old.scope),
+               old.request_role, _normal(old.message_date))
+        proposed.setdefault(key, (old, candidate, source))
+    if not proposed or len(targets) != 1:
+        return
+    check_payload = {
+        **extraction_payload(result, manifest),
+        "specificationEvidence": [candidate.model_dump() for _, candidate, _ in proposed.values()],
+    }
+    _, provenance, _ = resolve_email_evidence(check_payload)
+    verified_keys = {
+        (e["source_id"], _excerpt_normal(e["snippet"]), _normal(e["scope"]),
+         e["request_role"], _normal(e["message_date"]))
+        for e in provenance["Target U Value"].get("candidates", [])
+    }
+    for key, (old, candidate, source) in proposed.items():
+        if key not in verified_keys:
+            continue
+        result.specification_evidence.append(candidate)
+        result._evidence_repairs.append({
+            "reason": "Verified literal parenthetical U-value target role repair",
+            "before": old.model_dump(), "after": candidate.model_dump(),
             "contentSha256": source["contentSha256"],
         })
 
@@ -543,6 +592,15 @@ def _note_scope_matches(old, new, sources):
             and not _contains_excerpt(old.scope, source["text"]))
 
 
+def _same_parsed_timestamp(first, second):
+    try:
+        if any(not re.search(r"\b(?:19|20)\d{2}\b", value) for value in (first, second)):
+            return False
+        return _parse_message_date(first).replace(tzinfo=None) == _parse_message_date(second).replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        return False
+
+
 def _date_repair_allowed(old, new, sources):
     if _normal(old.message_date) == _normal(new["message_date"]):
         return True
@@ -551,13 +609,7 @@ def _date_repair_allowed(old, new, sources):
             or not source
             or _source_contains_excerpt(source, old.message_date)):
         return False
-    try:
-        if any(not re.search(r"\b(?:19|20)\d{2}\b", value) for value in (old.message_date, new["message_date"])):
-            return False
-        if (_parse_message_date(old.message_date).replace(tzinfo=None)
-                != _parse_message_date(new["message_date"]).replace(tzinfo=None)):
-            return False
-    except (ValueError, OverflowError):
+    if not _same_parsed_timestamp(old.message_date, new["message_date"]):
         return False
     if source["sourceType"] == "attachment":
         message = attachment_message(source, sources)
@@ -609,6 +661,36 @@ def repair_message_dates(result, manifest):
                         "before": old.model_dump(), "after": new.model_dump(),
                         "contentSha256": source["contentSha256"],
                         **({"emailHtmlSha256": source["emailHtmlSha256"]} if source.get("emailHtmlSha256") else {})})
+                    continue
+        elif source["sourceType"] == "attachment" and source.get("contentId"):
+            # Mirror the email-body unique containing-message repair for an inline
+            # image uniquely owned by one message via its Content-ID. Never repair
+            # client identity, reused CIDs, or an invented time absent from parent.
+            message = attachment_message(source, sources)
+            messages = source_email_messages(parent, include_plain=True)
+            old_messages = [m for m in messages if _normal(m["sentDate"]) == _normal(old.message_date)]
+            if (old.field not in {"Company", "Contact", "Date Received"}
+                    and message and message["sender"] and message["sentAt"]
+                    and _source_contains_excerpt(source, old.snippet)
+                    and not _source_contains_excerpt(source, old.message_date)):
+                same_time = _same_parsed_timestamp(old.message_date, message["sentDate"])
+                wrong_date = (bool(old_messages) or same_time) and _normal(old.message_date) != _normal(message["sentDate"])
+                wrong_role = (old.request_role in {"direct_request", "forwarded_request"}
+                              and old.request_role != message["requestRole"]
+                              and (_normal(old.message_date) == _normal(message["sentDate"]) or same_time))
+                if wrong_date or wrong_role:
+                    new = old.model_copy(update={
+                        "message_date": message["sentDate"],
+                        "request_role": (old.request_role if old.request_role == "document" and not wrong_role
+                                         else message["requestRole"]),
+                    })
+                    result.specification_evidence[index] = new
+                    result._evidence_repairs.append({
+                        "reason": "Verified unique containing-message image citation repair",
+                        "before": old.model_dump(), "after": new.model_dump(),
+                        "contentSha256": source["contentSha256"],
+                        "parentEmailContentSha256": parent["contentSha256"],
+                    })
                     continue
         replacements = {}
         for message in source_email_messages(parent):
@@ -771,6 +853,7 @@ def merge_recovery(initial, recovery, manifest):
             retained.append(old)
     unique = {e.model_dump_json(): e for e in (*retained, *recovery.specification_evidence)}
     initial.specification_evidence = list(unique.values())
+    repair_literal_u_value_citations(initial, manifest)
     verified, _ = evidence_diagnostics(initial, manifest)
     # A populated scalar without an applicable citation can never be published.
     # Withdraw it when a literal, verified non-request candidate identifies that

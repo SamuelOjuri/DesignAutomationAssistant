@@ -276,14 +276,58 @@ def _head_message(source):
     return heads[0] if len(heads) == 1 else None
 
 
+def _rejects_attachments(text):
+    return bool(
+        re.search(r"\b(?:ignore|disregard|do not use|don't use)\b.{0,100}\battach", text, re.I | re.S)
+        or re.search(r"\battach\w*\b.{0,80}\b(?:for information only|fyi only|do not use)\b", text, re.I | re.S)
+    )
+
+
 def _adopts_attachments(message):
     text = message["text"].removeprefix(message["headerSnippet"])
-    if (re.search(r"\b(?:ignore|disregard|do not use|don't use)\b.{0,100}\battach", text, re.I | re.S)
-            or re.search(r"\battach\w*\b.{0,80}\b(?:for information only|fyi only|do not use)\b", text, re.I | re.S)):
+    if _rejects_attachments(text):
         return False
     return bool(re.search(
-        r"\b(?:see|refer to|review|amend|revise|update|use|follow|as per|in accordance with)\b"
+        r"\b(?:see|refer to|review|look at|check|address|action|amend|revise|update|use|follow|as per|in accordance with)\b"
         r".{0,120}\battach(?:ed|ment)s?\b", text, re.I | re.S))
+
+
+def _adopts_below_message(message):
+    text = message["text"].removeprefix(message["headerSnippet"])
+    if (_rejects_attachments(text)
+            or re.search(r"\b(?:ignore|disregard|do not use|don't use)\b.{0,100}\b(?:below|earlier|previous|prior|older|quoted)\b", text, re.I | re.S)
+            or re.search(r"\b(?:below|earlier|previous|prior|older|quoted)\b.{0,80}\b(?:for information only|fyi only|do not use)\b", text, re.I | re.S)):
+        return False
+    return bool(re.search(
+        r"\b(?:send(?:ing)?|resend(?:ing)?|forward(?:ing)?|pass(?:ing)? on|chasing|see|refer to|review|look at|check|action|address|follow|as per|price|quote|update|amend|revise)\b"
+        r".{0,80}\b(?:below\s+(?:e-?mail|message|request|enquiry|inquiry|correspondence)|(?:e-?mail|message|request|enquiry|inquiry|correspondence)\s+below|the\s+below)\b",
+        text, re.I | re.S))
+
+
+def _adopting_message(parent, parent_message, *, context, child_sent_at=None):
+    """Return the message adopting parent's attachments, or None.
+
+    A chaser/resend wrapper (messageIndex 0 of the selected client request) that
+    explicitly forwards the immediately quoted non-internal message below may
+    inherit that message's attachment adoption when subjects and chronology match.
+    """
+    if _adopts_attachments(parent_message):
+        return parent_message
+    if (not context or parent["sourceId"] != context["sourceId"]
+            or parent_message["messageIndex"] != 0 or not _adopts_below_message(parent_message)):
+        return None
+    below_messages = [m for m in source_email_messages(parent) if m["messageIndex"] == 1]
+    if len(below_messages) != 1:
+        return None
+    below = below_messages[0]
+    subject = _thread_subject(parent_message)
+    if (internal_address(below["sender"]) or not below["sentAt"]
+            or below["sentAt"] > parent_message["sentAt"]
+            or (child_sent_at is not None and child_sent_at > below["sentAt"])
+            or not subject or _thread_subject(below) != subject
+            or not _adopts_attachments(below)):
+        return None
+    return below
 
 
 def adopted_attached_message(source, sources, context=None):
@@ -315,7 +359,8 @@ def adopted_attached_message(source, sources, context=None):
         current_head = _head_message(current)
         if (not parent_message or not current_head or not current_head["sentAt"]
                 or not parent_message["sentAt"] or current_head["sentAt"] > parent_message["sentAt"]
-                or not _adopts_attachments(parent_message)):
+                or _adopting_message(parent, parent_message, context=context,
+                                     child_sent_at=current_head["sentAt"]) is None):
             return None
         if parent["sourceId"] == context["sourceId"]:
             return {**head, "sourceId": body["sourceId"], "parentSourceId": body["parentSourceId"],
@@ -404,7 +449,8 @@ def technical_evidence_context(evidence, source, sources, context, contains):
             and contains(evidence["snippet"], context["text"])):
         return CURRENT_REQUEST_PRIORITY, context
     if (context and body and body.get("sourceId") == context["sourceId"]
-            and source.get("sourceType") == "attachment" and _adopts_attachments(context)):
+            and source.get("sourceType") == "attachment"
+            and _adopting_message(body, context, context=context) is not None):
         containing = attachment_message(source, sources) if source.get("contentId") else None
         if (not source.get("contentId") and evidence.get("role") == "requested"
                 or containing and containing["sender"] == context["sender"]

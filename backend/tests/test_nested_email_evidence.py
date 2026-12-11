@@ -315,3 +315,70 @@ def test_attached_head_overrides_adopted_thread_without_inheriting_its_notes():
     assert raw["Target U Value"] == "0.20"
     assert len(provenance["Target U Value"]["candidates"]) == 2 and not issues
     assert resolve_request_notes(data) == []
+
+
+def test_attached_email_adopted_by_look_at_and_chaser_forwarding_below_email():
+    # Render jobs 1974a3bc and 39e25509 (item 3424179703): the 9 Dec email asked
+    # to "look at the attached email" and the 11 Dec chaser forwarded "the below
+    # email" to Sales without repeating "attached", dropping all technical evidence
+    # and all four review notes from the attached review email.
+    review_note = "All calculations must be updated to BS 5250:2021."
+    look_at = "Would you be able to look at the attached email with comments on the U-value calcs please?"
+    sources = request_sources(outer_body=look_at, child_body=f"{review_note}\n[cid:section@detail]")
+    drawing = {"sourceId": "asset:1:attachment:0:attachment:0", "sourceType": "attachment", "status": "read",
+               "filename": "section.png", "contentSha256": "d" * 64, "text": "U-Value 0.18W/m2k.",
+               "observedAt": sources[1]["observedAt"], "contentId": "section@detail", "parentSourceId": CHILD}
+    sources.append(drawing)
+    target = candidate("Target U Value", "0.18W/m2k", "U-Value 0.18W/m2k.", source_id=drawing["sourceId"])
+    notes = [{"source_id": CHILD, "snippet": review_note, "category": "constraint", "scope": None}]
+    raw, _, issues = resolve_email_evidence(extraction(sources, [target], specificationRequestNotes=notes))
+    assert raw["Target U Value"] == "0.18W/m2k" and not issues
+    assert len(resolve_request_notes(extraction(sources, [target], specificationRequestNotes=notes))) == 1
+
+    # Chaser forwarding the 9 Dec request to Sales, keeping the same attachment.
+    chaser_body = (
+        "Just sending the below email to sales in case the design email isn't picked up.\n\n"
+        "From: Technical Department\nSent: 16 November 2026 11:00\n"
+        "To: Design <design@taperedplus.co.uk>\nSubject: FW: Existing roof\n\n" + look_at
+    )
+    chaser_sources = [email(OUTER, chaser_body), sources[1], drawing]
+    assert [m["sourceId"] for m in adopted_request_contexts(chaser_sources)] == [CHILD]
+    chaser_data = extraction(chaser_sources, [target], specificationRequestNotes=notes)
+    raw, _, issues = resolve_email_evidence(chaser_data)
+    assert raw["Target U Value"] == "0.18W/m2k" and not issues
+    assert [n["snippet"] for n in resolve_request_notes(chaser_data)] == [review_note]
+
+
+@pytest.mark.parametrize("case", [
+    "rejects_attached", "below_for_info", "internal_below", "different_subject", "child_newer_than_below", "deep_quote",
+])
+def test_below_email_forwarding_rejects_negative_internal_mismatched_and_deep_quotes(case):
+    look_at = "Would you be able to look at the attached email please?"
+    top = "Just sending the below email to sales."
+    below_sender = "Technical Department"
+    below_date = "16 November 2026 11:00"
+    below_subject = "FW: Existing roof"
+    below_body = look_at
+    if case == "rejects_attached":
+        top = "Just sending the below email. Please ignore the attached email."
+    elif case == "below_for_info":
+        top = "Just sending the below email for information only."
+    elif case == "internal_below":
+        below_sender = "Sales <sales@taperedplus.co.uk>"
+    elif case == "different_subject":
+        below_subject = "Unrelated roof"
+    elif case == "child_newer_than_below":
+        below_date = "16 November 2026 10:00"  # Earlier than CHILD_DATE (10:45:51).
+    elif case == "deep_quote":
+        below_body = (
+            "Please check progress.\n\nFrom: Contractor <c@other.example>\nSent: 16 November 2026 10:50\n"
+            "To: Technical <t@client.example>\nSubject: FW: Existing roof\n\n" + look_at
+        )
+    outer_body = (f"{top}\n\nFrom: {below_sender}\nSent: {below_date}\n"
+                  f"To: Design <design@taperedplus.co.uk>\nSubject: {below_subject}\n\n{below_body}")
+    sources = [email(OUTER, outer_body), request_sources()[1]]
+    assert adopted_request_contexts(sources) == []
+    raw, provenance, issues = resolve_email_evidence(
+        extraction(sources, [candidate("Decking", "plywood deck", "The build-up includes a plywood deck.")]))
+    assert raw["Decking"] is None and not issues and provenance["Decking"]["excludedCandidates"]
+

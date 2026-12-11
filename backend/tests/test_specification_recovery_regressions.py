@@ -13,7 +13,8 @@ from backend.app.services.performance_specification_evidence import (
 )
 from backend.app.services.specification_recovery import (
     extraction_payload, repair_literal_scale_citations, repair_literal_u_value_citations,
-    repair_note_list_formatting, repair_spreadsheet_cell_citations, repair_template_markers,
+    repair_message_dates, repair_note_list_formatting, repair_spreadsheet_cell_citations,
+    repair_template_markers,
 )
 from backend.app.services.specification_references import recommend_drawing_candidates
 from backend.app.services.specification_review_sources import WITHHELD_REQUEST_NOTE_CODE, _withheld_note_issues
@@ -1537,3 +1538,124 @@ def test_client_identity_without_a_literal_excluded_citation_still_fails(monkeyp
     initial = parameters(company="Example Roofing Ltd", specification_evidence=[fact])
     with pytest.raises(ValueError, match="Populated extraction has no verified applicable evidence"):
         extract_twice(initial, initial, logo_thread("sam@other.example"))
+
+
+INLINE_IMAGE_DATE = "Thursday, December 10, 2026 2:22 PM"
+INLINE_IMAGE_EMAIL = (
+    f"From: Client <client@example.com>\nTo: Sales <sales@taperedplus.co.uk>\n"
+    f"Subject: Example Roof\nDate: {SENT}\n\nPlease proceed.\n\n"
+    f"From: Sales <sales@taperedplus.co.uk>\nSent: {INLINE_IMAGE_DATE}\n"
+    "To: Client <client@example.com>\nSubject: Example Roof\n\n[cid:plan@inline]"
+)
+
+
+def inline_image_manifest(*, duplicate=False):
+    text = INLINE_IMAGE_EMAIL
+    if duplicate:
+        text += ("\n\nFrom: Sales <sales@taperedplus.co.uk>\nSent: Wednesday, December 9, 2026 1:00 PM\n"
+                 "To: Client <client@example.com>\nSubject: Example Roof\n\n[cid:plan@inline]")
+    image = source("asset:1:attachment:0", "BauderROCK")
+    image["contentId"] = "plan@inline"
+    return [source("asset:1:body", text, "email_body"), image]
+
+
+@pytest.mark.parametrize("claimed_date,claimed_role,expected_role", [
+    (INLINE_IMAGE_DATE, "direct_request", "forwarded_request"),
+    (SENT, "direct_request", "forwarded_request"),
+    ("10 December 2026 14:22", "direct_request", "forwarded_request"),
+    (SENT, "document", "document"),
+])
+def test_unique_inline_image_citation_repairs_wrong_date_or_role(claimed_date, claimed_role, expected_role):
+    # Render job e1def50a (item 3421452415): BauderROCK from a uniquely owned
+    # inline PNG failed attempt 1 when its date or direct/forwarded role did not
+    # match the containing forwarded message header.
+    fact = candidate("Tapered Insulation", "BauderROCK", "BauderROCK",
+                     request_role=claimed_role, message_date=claimed_date, scope="Main Flat Roof")
+    replies = iter([parameters(tapered_insulation="BauderROCK", specification_evidence=[fact])])
+    client = LegacyGeminiClient("offline", generate_content=lambda *args, **kwargs: SimpleNamespace(parsed=next(replies)))
+    manifest = inline_image_manifest()
+
+    result = client.extract_design_parameters_with_manifest("Synthetic source context", manifest)
+    repaired = result.specification_evidence[0]
+    assert (repaired.message_date, repaired.request_role) == (INLINE_IMAGE_DATE, expected_role)
+    raw, _, issues = resolve_email_evidence(extraction_payload(result, manifest))
+    assert raw["Tapered Insulation"] == "BauderROCK" and not issues
+    repair, = result._evidence_repairs
+    assert repair["reason"] == "Verified unique containing-message image citation repair"
+    assert repair["contentSha256"] == "abc" and repair["parentEmailContentSha256"] == "abc"
+
+
+@pytest.mark.parametrize("case", ["reused_cid", "invented_time", "client_field"])
+def test_inline_image_date_repair_rejects_reused_cid_invented_time_and_client_fields(case):
+    manifest = inline_image_manifest(duplicate=case == "reused_cid")
+    field = "Company" if case == "client_field" else "Tapered Insulation"
+    date = "Wednesday, December 9, 2026 9:00 AM" if case == "invented_time" else SENT
+    fact = candidate(field, "BauderROCK", "BauderROCK", request_role="direct_request", message_date=date)
+    result = parameters(**{field.lower().replace(" ", "_"): "BauderROCK"}, specification_evidence=[fact])
+
+    repair_message_dates(result, manifest)
+
+    assert result.specification_evidence[0].message_date == date
+    assert result.specification_evidence[0].request_role == "direct_request"
+    assert not result._evidence_repairs
+
+
+SOHO_U_VALUE_LINE = "U-Value: 0.17 W/m\u00b2K (0.18 Target)"
+
+
+@pytest.mark.parametrize("scalar,roles", [
+    ("0.18", [("achieved", "0.17 W/m\u00b2K"), ("baseline", "0.18")]),
+    ("0.18 W/m\u00b2K", [("achieved", "0.17 W/m\u00b2K")]),
+])
+def test_populated_target_u_value_adds_requested_role_from_literal_parenthetical_line(scalar, roles):
+    # Render job b8b90c77 (item 3430970139): Target U Value was populated from
+    # 'U-Value: 0.17 W/m²K (0.18 Target)' while citing it only as achieved/baseline.
+    evidence = [candidate("Target U Value", val, SOHO_U_VALUE_LINE, role=role) for role, val in roles]
+    replies = iter([parameters(target_u_value=scalar, specification_evidence=evidence)])
+    client = LegacyGeminiClient("offline", generate_content=lambda *args, **kwargs: SimpleNamespace(parsed=next(replies)))
+    manifest = [source("asset:1:attachment:0", SOHO_U_VALUE_LINE)]
+
+    result = client.extract_design_parameters_with_manifest("Synthetic source context", manifest)
+    raw, _, issues = resolve_email_evidence(extraction_payload(result, manifest))
+
+    assert raw["Target U Value"] == "0.18" and not issues
+    assert any(e.role == "achieved" and e.value == "0.17 W/m\u00b2K" for e in result.specification_evidence)
+    assert any(e.role == "requested" and e.value == "0.18" for e in result.specification_evidence)
+    repair, = result._evidence_repairs
+    assert repair["reason"] == "Verified literal parenthetical U-value target role repair"
+    assert repair["after"]["role"] == "requested" and repair["after"]["value"] == "0.18"
+
+
+def test_split_initial_scalar_and_recovered_achieved_parenthetical_target_resolves():
+    achieved = candidate("Target U Value", "0.17 W/m\u00b2K", SOHO_U_VALUE_LINE, role="achieved")
+    manifest = [source("asset:1:attachment:0", SOHO_U_VALUE_LINE)]
+    result = extract_twice(parameters(target_u_value="0.18"), parameters(specification_evidence=[achieved]), manifest)
+    raw, _, issues = resolve_email_evidence(extraction_payload(result, manifest))
+    assert raw["Target U Value"] == "0.18" and not issues
+    assert any(r["reason"] == "Verified literal parenthetical U-value target role repair"
+               for r in result._evidence_repairs)
+
+
+@pytest.mark.parametrize("case", ["achieved_value", "withdrawn_present", "competing_target", "unadopted_attached"])
+def test_parenthetical_target_role_repair_never_promotes_achieved_withdrawn_competing_or_unadopted(monkeypatch, case):
+    monkeypatch.setattr(settings, "design_processing_internal_email_domains", "taperedplus.co.uk")
+    if case == "unadopted_attached":
+        manifest = request_sources(outer_body="Earlier correspondence for information.", child_body=SOHO_U_VALUE_LINE)
+        evidence = [attached_candidate("Target U Value", "0.17 W/m\u00b2K", SOHO_U_VALUE_LINE, role="achieved")]
+        scalar = "0.18"
+    else:
+        other = SOHO_U_VALUE_LINE.replace("0.18", "0.15")
+        manifest = [source("asset:1:attachment:0", SOHO_U_VALUE_LINE + "\n" + other)]
+        evidence = [candidate("Target U Value", "0.17 W/m\u00b2K", SOHO_U_VALUE_LINE, role="achieved")]
+        scalar = "0.17 W/m\u00b2K" if case == "achieved_value" else "0.18"
+        if case == "withdrawn_present":
+            evidence.append(candidate("Target U Value", "0.18", SOHO_U_VALUE_LINE, role="withdrawn"))
+        elif case == "competing_target":
+            evidence.append(candidate("Target U Value", "0.14 W/m\u00b2K", other, role="achieved", scope="Roof 2"))
+    result = parameters(target_u_value=scalar, specification_evidence=evidence)
+
+    repair_literal_u_value_citations(result, manifest)
+
+    assert not any(e.role == "requested" for e in result.specification_evidence)
+    assert not result._evidence_repairs
+

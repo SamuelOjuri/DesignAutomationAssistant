@@ -1173,6 +1173,56 @@ resolve, and none newly blocks. This changes the verifier and extraction recover
 only; `output-v22` is unchanged and no re-extraction is forced. Deploy the design
 worker, specification publisher and API together.
 
+**11 December post-deploy recovery and adoption fixes.** Three first-attempt
+evidence failures on 11 December recovered on attempt 2, but could exhaust retries
+on previously published items where final-attempt withholding does not apply:
+
+- *Inline-image containing-message repair.* For non-client fields citing an inline
+  image (`contentId`) uniquely owned by one message in its parent email,
+  `repair_message_dates` now mirrors the email-body repair: when the claimed
+  `message_date` matches another literal header in that parent email or reformats
+  the owning message's timestamp, or `request_role` mislabels `direct_request` vs
+  `forwarded_request`, it restores the owning message's literal `Sent`/`Date` header
+  and role (preserving `document` when only the date was wrong) and audits
+  `Verified unique containing-message image citation repair`. Reused Content-IDs,
+  invented timestamps, dates literal in the image itself, and client-identity fields
+  are never repaired. Item `3421452415` (job `e1def50a`) failed attempt 1 on
+  Tapered Insulation `BauderROCK` from a uniquely owned forwarded inline PNG.
+- *Attached-email adoption phrasing and chaser/resend wrappers.* Attachment adoption
+  (`_adopts_attachments`) now recognises `look at`, `check`, `address`, and `action`
+  alongside the existing verbs while keeping all negative guards (`ignore`, `do not
+  use`, `for information only`, `fyi only`). When the selected outer request
+  (`messageIndex == 0`) is a short resend/chaser explicitly forwarding the email
+  below (for example `"Just sending the below email to sales..."`) without repeating
+  `"attached"`, it may inherit attachment adoption from the immediately quoted
+  message (`messageIndex == 1`) only when that message is not internal, matches the
+  same thread subject, satisfies chronological order (`attached <= below <= outer`),
+  and itself adopts attachments; genuinely unadopted attached emails remain excluded
+  and continue failing for retry. Item `3424179703` (jobs `1974a3bc` on 9 December
+  and `39e25509` on 11 December) failed attempt 1 both days and dropped all four
+  technical review notes from `attached-email-1.eml` because the 9 December email
+  asked to `"look at the attached email"` and the 11 December follow-up forwarded
+  `"the below email"` to Sales.
+- *Parenthetical U-value target role repair.* When `Target U Value` is populated with
+  no `requested` or `withdrawn` citation and verified `achieved`/`baseline` evidence
+  quotes one unambiguous literal `U-Value: <achieved> <unit> (<target> Target)` line
+  whose `<target>` matches the populated scalar (bare or with that line's unit),
+  `repair_literal_u_value_citations` appends a `requested` citation for `<target>`
+  (leaving the original `achieved`/`baseline` citation intact) once every verifier
+  gate—including timestamp and adopted-request checks—accepts it, audited as
+  `Verified literal parenthetical U-value target role repair`. Achieved values,
+  withdrawn targets, competing targets across roofs, and unadopted attached emails
+  are never promoted. Item `3430970139` (job `b8b90c77`) failed attempt 1 when
+  `Target U Value` was populated from `U-Value: 0.17 W/m²K (0.18 Target)` with only
+  `achieved`/`baseline` citations.
+
+A read-only replay of all 426 stored current-version item extractions and 39 recent
+failed-job payloads caused zero regressions; only item `3424179703` changed,
+restoring `Target U Value`, `Membrane`, `VCL`, a reviewable `Decking` conflict, and
+all four request notes with no unresolved issues. This changes extraction recovery
+and request-context adoption only; `output-v22` is unchanged. Deploy the design
+worker, specification publisher and API together.
+
 The following prefix-only policy describes the earlier `output-v17` release; it
 is superseded by the generalized Phase 3 parser described above.
 
