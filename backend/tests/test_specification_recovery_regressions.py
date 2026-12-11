@@ -5,11 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 from backend.app.config import settings
-from backend.app.services.legacy_enquiry.llm import LegacyGeminiClient
+from backend.app.services.legacy_enquiry.llm import LegacyGeminiClient, _unresolved_fields
 from backend.app.services.legacy_enquiry.parameter_extraction import extract_parameters
 from backend.app.services.performance_specification_evidence import (
-    UNCONFIRMED_REFERENCE, VALUE_CONFLICT, WITHHELD_EVIDENCE, resolve_baseline_drawing_identity,
-    resolve_email_evidence, resolve_request_notes,
+    UNCONFIRMED_REFERENCE, VALUE_CONFLICT, WITHHELD_EVIDENCE, request_note_diagnostics,
+    resolve_baseline_drawing_identity, resolve_email_evidence, resolve_request_notes,
 )
 from backend.app.services.specification_recovery import (
     extraction_payload, repair_literal_scale_citations, repair_literal_u_value_citations,
@@ -1154,16 +1154,34 @@ def test_same_fact_with_an_unverifiable_alternate_date_is_redundant():
     assert provenance["Membrane"]["selected"]["message_date"] == FORWARDED_DATE
 
 
-def test_unverifiable_alternate_date_still_blocks_when_the_field_has_another_value():
-    # The copy's real date could reorder the roof's values, so it remains a review issue.
+def test_date_only_copy_is_redundant_when_its_roof_has_one_value():
+    # Render jobs f1d76f61 and 7a9ba4b8 (item 3420694354): Tapered Insulation `VIP`
+    # verified on L6 at its forwarded message, and a copy dated by the forwarding
+    # email blocked all six attempts because another roof had `Bauder PIR G16`.
+    # Dates order values only within one roof (or against project-wide values).
     verified = forwarded_fact("VM Zinc membrane", "Membrane: VM Zinc membrane", scope="Roof 1")
     other = forwarded_fact("Single ply", "Roof 2 membrane: Single ply", scope="Roof 2")
     copy = {**verified, "request_role": "direct_request", "message_date": CLIENT_DATE}
     data = extraction([source("asset:1:body", FORWARDED_SPEC, "email_body")], [verified, other, copy])
-    raw, provenance, issues = resolve_email_evidence(data, ["Roof 1"])
-    assert raw["Membrane"] == "VM Zinc membrane"
-    assert issues["Membrane"] == "Candidate request timestamp could not be verified"
+    raw, provenance, issues = resolve_email_evidence(data)
+    assert provenance["Membrane"]["rejectedCandidates"][0]["status"] == "redundant"
+    assert issues["Membrane"] == VALUE_CONFLICT and not _unresolved_fields(provenance, issues)
+    raw, _, issues = resolve_email_evidence(data, ["Roof 1"])
+    assert raw["Membrane"] == "VM Zinc membrane" and "Membrane" not in issues
+
+
+@pytest.mark.parametrize("competitor", [
+    {"scope": None},  # A project-wide value is ordered against the roof by date.
+    {"scope": "Roof 1"},  # The copy's own roof has another value.
+])
+def test_unverifiable_alternate_date_still_blocks_when_its_date_could_reorder_a_value(competitor):
+    verified = forwarded_fact("VM Zinc membrane", "Membrane: VM Zinc membrane", scope="Roof 1")
+    other = forwarded_fact("Single ply", "Roof 2 membrane: Single ply", **competitor)
+    copy = {**verified, "request_role": "direct_request", "message_date": CLIENT_DATE}
+    data = extraction([source("asset:1:body", FORWARDED_SPEC, "email_body")], [verified, other, copy])
+    _, provenance, issues = resolve_email_evidence(data, ["Roof 1"])
     assert provenance["Membrane"]["rejectedCandidates"][0]["status"] == "unverified"
+    assert "Membrane" in _unresolved_fields(provenance, issues)
 
 
 RENDER_SPREADSHEET = (
@@ -1434,3 +1452,88 @@ def test_external_client_identity_is_kept_beside_a_staff_relay():
     result = LegacyGeminiClient("offline", generate_content=lambda *args: SimpleNamespace(parsed=dict(reply))
                                 ).extract_design_parameters_with_manifest("Synthetic source context", manifest)
     assert result.contact == "Alex Example"
+
+
+INLINE_IMAGE_NOTE = ("Please see below for Block B level 6.\n{image}\n"
+                     "@Designer, this is not going to achieve the U-value.\nMembrane: {image} Bauder Thermofol")
+
+
+@pytest.mark.parametrize("image", ["[cid:image001.png@01DD87B7.D91C2C10]",
+                                   " [Image: cid:image001.png@01DD87B7.D91C2C10] "])
+def test_excerpt_may_omit_an_inline_image_placeholder(image):
+    # Render job 6327d6e9 (item 3420799943): a request note quoted the email text
+    # around Outlook's inline-image placeholder without it, failing all three attempts.
+    quote = "Please see below for Block B level 6. @Designer, this is not going to achieve the U-value."
+    data = {**extraction([source("asset:1:body", INLINE_IMAGE_NOTE.format(image=image), "email_body")],
+                         [candidate("Membrane", "Bauder Thermofol", "Membrane: Bauder Thermofol",
+                                    source_id="asset:1:body")]),
+            "specificationRequestNotes": [note(quote, source_id="asset:1:body")]}
+    assert len(resolve_request_notes(data)) == 1
+    raw, _, issues = resolve_email_evidence(data)
+    assert raw["Membrane"] == "Bauder Thermofol" and "Membrane" not in issues
+
+
+@pytest.mark.parametrize("text,quote", [
+    ("Use Rock[cid:image001.png@01DD87B7]deck", "Use Rockdeck"),  # Never joins two words.
+    (INLINE_IMAGE_NOTE.format(image="[cid:a@b]"), "Please see below for Block C level 6."),
+])
+def test_inline_image_placeholder_never_verifies_changed_text(text, quote):
+    data = {**extraction([source("asset:1:body", text, "email_body")], []),
+            "specificationRequestNotes": [note(quote, source_id="asset:1:body")]}
+    assert request_note_diagnostics(data) == {0: "Request note has an unverified source/excerpt"}
+
+
+LOGO_THREAD = ("From: Alex Example <{requester}>\nTo: Sales <sales@taperedplus.co.uk>\n"
+               f"Subject: Example Roof\nDate: {SENT}\n\nPlease price the roof.\nKind regards\n[cid:logo@client]\n\n"
+               "From: Sam Example <{colleague}>\nSent: 29 October 2026 10:00\nTo: Sales <sales@taperedplus.co.uk>\n"
+               "Subject: Example Roof\n\nEarlier enquiry.\n[cid:logo@client]")
+
+
+def logo_thread(colleague, requester="alex@client.example"):
+    logo = source("asset:1:attachment:0", "Alex Example - Example Roofing")
+    logo["contentId"] = "logo@client"
+    return [source("asset:1:body", LOGO_THREAD.format(requester=requester, colleague=colleague), "email_body"),
+            logo]
+
+
+@pytest.mark.parametrize("requester,colleague,field,value,applies", [
+    ("alex@client.example", "sam@client.example", "Company", "Example Roofing", True),
+    ("alex@client.example", "sam@other.example", "Company", "Example Roofing", False),
+    ("alex@gmail.com", "sam@gmail.com", "Company", "Example Roofing", False),  # A free mailbox is no organisation.
+    ("alex@client.example", "sam@client.example", "Contact", "Alex Example", False),  # Never identifies a person.
+])
+def test_requester_logo_reused_by_a_same_domain_colleague_identifies_only_the_company(
+        monkeypatch, requester, colleague, field, value, applies):
+    # Render job 0b5d0029 (item 3423712315): the requester's signature logo was also
+    # embedded by a colleague at the same client domain, so Company never verified.
+    monkeypatch.setattr(settings, "design_processing_internal_email_domains", "taperedplus.co.uk")
+    fact = candidate(field, value, "Alex Example - Example Roofing", request_role="direct_request")
+    raw, provenance, _ = resolve_email_evidence(extraction(logo_thread(colleague, requester), [fact]))
+    assert (raw[field] == value) is applies
+    assert bool(provenance[field].get("excludedCandidates")) is not applies
+
+
+@pytest.mark.parametrize("field,value", [("Company", "Example Roofing"), ("Contact", "Alex Example")])
+def test_client_identity_cited_only_from_another_sender_is_withdrawn_not_failed(monkeypatch, field, value):
+    # Render job 0b5d0029 failed all three attempts on a populated Company whose only
+    # citation verification excluded from the selected client request.
+    monkeypatch.setattr(settings, "design_processing_internal_email_domains", "taperedplus.co.uk")
+    manifest = logo_thread("sam@other.example")
+    fact = candidate(field, value, "Alex Example - Example Roofing", request_role="direct_request")
+    initial = parameters(**{field.lower(): value}, specification_evidence=[fact])
+    result = extract_twice(initial, initial, manifest)
+    assert getattr(result, field.lower()) is None
+    withdrawn, = [r for r in result._evidence_repairs if r.get("field") == field]
+    assert withdrawn["reason"] == "Verified fact is not a current request"
+    assert withdrawn["exclusionReason"] == "Evidence does not belong to the selected client request"
+    raw, provenance, issues = resolve_email_evidence(extraction_payload(result, manifest))
+    assert raw[field] is None and field not in issues and provenance[field]["excludedCandidates"]
+
+
+def test_client_identity_without_a_literal_excluded_citation_still_fails(monkeypatch):
+    monkeypatch.setattr(settings, "design_processing_internal_email_domains", "taperedplus.co.uk")
+    fact = candidate("Company", "Example Roofing Ltd", "Alex Example - Example Roofing Ltd",
+                     request_role="direct_request")
+    initial = parameters(company="Example Roofing Ltd", specification_evidence=[fact])
+    with pytest.raises(ValueError, match="Populated extraction has no verified applicable evidence"):
+        extract_twice(initial, initial, logo_thread("sam@other.example"))

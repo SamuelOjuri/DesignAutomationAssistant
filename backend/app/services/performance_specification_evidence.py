@@ -53,11 +53,18 @@ def _normal(value):
     return re.sub(r"\s+", " ", str(value or "")).strip().casefold()
 
 
+# Where an inline image sat in an email: Outlook plain text '[cid:image001.png@...]'
+# and the HTML reader's '[Image: cid:...]'. A placeholder is not quotable text.
+_INLINE_IMAGE_PLACEHOLDER = re.compile(r"\[(?:image:\s*)?cid:[^\]\r\n]{1,256}\]", re.IGNORECASE)
+
+
 def _excerpt_normal(value):
     # PDF text readers may add Markdown emphasis/code around labels or cells.
     # Ignore only paired presentation markers, preserving numbers, punctuation,
     # table separators and word order. Never join excerpts across an ellipsis.
-    text = re.sub(r"\\([*`])", r"\1", str(value or ""))
+    # An inline image placeholder becomes a space, so it never joins two words.
+    text = _INLINE_IMAGE_PLACEHOLDER.sub(" ", str(value or ""))
+    text = re.sub(r"\\([*`])", r"\1", text)
     text = re.sub(r"(?<!\*)\*\*([^*\n]+)\*\*(?!\*)|`([^`\n]+)`", lambda m: m[1] or m[2], text)
     text = re.sub(r"(?<=\d)\s*:\s*(?=\d)", ":", text)
     return _normal(text)
@@ -378,6 +385,22 @@ def _scope_key(value):
     return drawing_reference_key(value)
 
 
+def _single_value_roof(label, failure, verified):
+    """Whether a date-only copy's own roof has one verified value and nothing to reorder.
+
+    Dates order candidates only within one scope, and a selected roof against
+    project-wide (unscoped) candidates. Without unscoped candidates, a roof whose
+    verified candidates all state the copy's value keeps it whatever its real date;
+    other roofs' values stay a reviewable conflict.
+    """
+    if failure["scope"] is None or any(evidence["scope"] is None for evidence in verified):
+        return False
+    scope = _scope_key(failure["scope"])
+    return {_excerpt_normal(_comparable_value(label, evidence["value"]))
+            for evidence in verified if _scope_key(evidence["scope"]) == scope
+            } == {_excerpt_normal(_comparable_value(label, failure["value"]))}
+
+
 def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_references=False):
     if extraction.get("specificationEvidenceVersion") != EVIDENCE_VERSION:
         raise ValueError("Waiting for evidence-aware extraction")
@@ -523,9 +546,10 @@ def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_reference
         # Its verified excerpt must still contain the value's words in order.
         undated = {_fact_key(evidence) for evidence in candidates[label] if evidence["observedAt"] is None}
         # Only the date failed for a timestamp rejection; its excerpt, scope and
-        # value verified. When every verified candidate states that same value,
-        # its claimed date or direct/forwarded role cannot add, supersede or
-        # reorder a value, so the copy is redundant even if the fact is dated.
+        # value verified. When every verified candidate that its date could be
+        # ordered against states that same value, its claimed date or
+        # direct/forwarded role cannot add, supersede or reorder a value, so the
+        # copy is redundant even if the fact is dated.
         verified_facts = {_fact_key(evidence) for evidence in candidates[label]}
         single_value = len({_excerpt_normal(_comparable_value(label, evidence["value"]))
                             for evidence in candidates[label]}) == 1
@@ -534,8 +558,8 @@ def resolve_email_evidence(extraction, scopes=(), *, _include_baseline_reference
                 failure["status"] = "repaired"
             elif ((failure["reason"] in REDUNDANT_REJECTION_REASONS and _fact_key(failure) in undated
                    and _words_in_order(failure["value"], failure["snippet"]))
-                  or (failure["reason"] == UNVERIFIED_TIMESTAMP and single_value
-                      and _fact_key(failure) in verified_facts)
+                  or (failure["reason"] == UNVERIFIED_TIMESTAMP and _fact_key(failure) in verified_facts
+                      and (single_value or _single_value_roof(label, failure, candidates[label])))
                   or any(_restates_u_value(failure, evidence) or _restates_verified_value(failure, evidence)
                          for evidence in candidates[label])):
                 failure["status"] = "redundant"

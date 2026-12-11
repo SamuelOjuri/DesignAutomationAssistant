@@ -789,15 +789,27 @@ def merge_recovery(initial, recovery, manifest):
                 _normal(_comparable_value(label, value)) == _normal(_comparable_value(label, e["value"]))
                 for e in verified[label].get("candidates", [])):
             continue
+        # Client identity cited only from another message than the selected client
+        # request names someone else, so it is withdrawn like a non-request fact.
+        # Technical facts from unadopted context still fail for a fresh response.
+        excluded = (verified[label].get("excludedCandidates", []) if label in {"Company", "Contact"}
+                    else [])
         for evidence in initial.specification_evidence:
             source = sources.get(evidence.source_id)
-            if (evidence.field == label and evidence.role in {"achieved", "baseline", "withdrawn", "lookup"}
+            claim = evidence.model_dump()
+            exclusion = next((e["reason"] for e in excluded
+                              if {k: v for k, v in e.items() if k != "reason"} == claim), None)
+            if (evidence.field == label and (evidence.role in {"achieved", "baseline", "withdrawn", "lookup"}
+                                             or exclusion is not None)
                     and _normal(_comparable_value(label, value)) == _normal(_comparable_value(label, evidence.value))
                     and source and source["status"] == "read"
-                    and _contains_excerpt(evidence.snippet, source["text"]) and _value_supported(evidence.model_dump())):
+                    and (_source_contains_excerpt(source, evidence.snippet) if exclusion is not None
+                         else _contains_excerpt(evidence.snippet, source["text"]))
+                    and _value_supported(claim)):
                 setattr(initial, name, None)
                 initial._evidence_repairs.append({"reason": "Verified fact is not a current request",
-                    "field": label, "before": value, "after": None, "evidence": evidence.model_dump(),
+                    "field": label, "before": value, "after": None, "evidence": claim,
+                    **({"exclusionReason": exclusion} if exclusion is not None else {}),
                     "contentSha256": source["contentSha256"]})
                 break
     _merge_request_notes(initial, recovery, manifest)

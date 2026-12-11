@@ -32,6 +32,7 @@ import tldextract
 
 from .. import monday_client
 from .monday_metadata_fields import ACCOUNTS_BOARD_ID
+from .specification_request_context import GENERIC_EMAIL_DOMAINS
 
 
 CONTACTS_BOARD_ID = "1654217228"
@@ -64,10 +65,6 @@ MATCH_RATIONALES = {
 }
 
 _LEGAL_SUFFIXES = frozenset({"inc", "incorporated", "limited", "llc", "llp", "ltd", "plc"})
-_GENERIC_EMAIL_DOMAINS = frozenset({
-    "aol.com", "gmail.com", "googlemail.com", "hotmail.com", "icloud.com", "live.com", "mac.com",
-    "me.com", "msn.com", "outlook.com", "proton.me", "protonmail.com", "yahoo.com", "yahoo.co.uk",
-})
 _SIGNATURE_WEBSITE_LINE = re.compile(r"^\s*(?:w|web|website)\s*:\s*(.+?)\s*$", re.IGNORECASE)
 _WEBSITE_CANDIDATE = re.compile(
     r"(?:https?://|www\.)[^\s<>()]+|"
@@ -259,7 +256,7 @@ def requester_identity(
         return RequesterIdentity(email_address=None, domain=None, company=company)
     email_address, domain = sender
     return RequesterIdentity(
-        email_address=email_address, domain=None if domain in _GENERIC_EMAIL_DOMAINS else domain,
+        email_address=email_address, domain=None if domain in GENERIC_EMAIL_DOMAINS else domain,
         company=company, website_domains=signature_website_domains(str(message.get("text") or "")))
 
 

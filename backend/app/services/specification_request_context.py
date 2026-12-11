@@ -13,6 +13,11 @@ from .specification_semantics import ARCHIVE_EXPANDED_STATUS, DOCX_EXPANDED_STAT
 
 
 CLIENT_FIELDS = frozenset({"Company", "Contact", "Date Received"})
+# Free mailbox providers: a shared domain identifies no organisation.
+GENERIC_EMAIL_DOMAINS = frozenset({
+    "aol.com", "gmail.com", "googlemail.com", "hotmail.com", "icloud.com", "live.com", "mac.com",
+    "me.com", "msn.com", "outlook.com", "proton.me", "protonmail.com", "yahoo.com", "yahoo.co.uk",
+})
 ADOPTED_THREAD_PRIORITY = 1
 ADOPTED_MESSAGE_PRIORITY = 2
 CURRENT_REQUEST_PRIORITY = 3
@@ -480,10 +485,26 @@ def client_evidence_applies(evidence, source, sources, context, contains):
     if parent and source.get("contentId"):
         messages = attachment_messages(source, sources)
         return (any(_client_message_applies(evidence, message, context) for message in messages)
-                and all(message["sender"] in {None, context["sender"]} for message in messages))
+                and all(message["sender"] in {None, context["sender"]}
+                        or (evidence["field"] == "Company" and _requester_colleague(message["sender"], context))
+                        for message in messages))
     # Explicit requester forms, including standalone source documents.
     return evidence["request_role"] == "direct_request" and (
         parent is None or parent["sourceId"] == context["sourceId"])
+
+
+def _requester_colleague(address, context):
+    """Another external sender at the requester's own organisation email domain.
+
+    One Content-ID is one image, so a logo the requester's own signature embeds
+    remains that company's branding when a colleague's signature reuses it. It
+    never identifies a person; other domains' and free mailboxes' senders stay excluded.
+    """
+    _, at, domain = str(address or "").rpartition("@")
+    _, requester_at, requester_domain = str(context["sender"] or "").rpartition("@")
+    domain = domain.casefold()
+    return bool(at and requester_at and domain and domain not in GENERIC_EMAIL_DOMAINS
+                and not internal_address(address) and domain == requester_domain.casefold())
 
 
 def _client_message_applies(evidence, message, context):

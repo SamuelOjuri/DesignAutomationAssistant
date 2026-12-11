@@ -299,7 +299,8 @@ matching roof/drawing selects its candidates; otherwise verified conflicts publi
 their alternatives in the field's review note.
 A value common to all represented roofs can be used without selecting one roof.
 Excerpt verification ignores paired Markdown bold/code markers added by PDF text
-extraction while retaining contiguous text, punctuation and token boundaries.
+extraction, and inline email image placeholders (`[cid:…]`, `[Image: cid:…]`), while
+retaining contiguous text, punctuation and token boundaries.
 It does not join excerpts across ellipses. A verified recovery candidate repairs a
 rejected excerpt only for the same field, value, source, scope, issuer, request role
 and date. Rejected candidates remain in provenance as `rejectedCandidates`, with
@@ -309,7 +310,9 @@ outer Date header when its inherited timestamp matches that parent's timestamp.
 Inline images can instead use the literal Date/Sent header of their unique containing
 message, verified through Content-ID and message boundaries. Reused or unmatched
 Content-IDs cannot establish a drawing's date. Repeated signatures can identify the
-selected client when every occurrence belongs to that same sender. An unrelated
+selected client when every occurrence belongs to that same sender; a Company logo
+the requester's own signature embeds may also recur in a colleague's signature at
+the requester's external email domain. An unrelated
 message or a date mentioned only in prose cannot establish attachment chronology.
 Undated documents retain their carrying email time as `sourceObservedAt`, independently
 of the candidate's fact time; a later email carrying an older image cannot silently
@@ -1002,7 +1005,8 @@ value. Its excerpt, scope and value already verified, and with a single value it
 claimed date or direct/forwarded role cannot add, supersede or reorder anything;
 the verified candidate's date remains the one selected. If the field has another
 verified value (another roof's or a later request's), the copy still blocks,
-because its real date could change which value is current. Responses commonly
+because its real date could change which value is current. Since 11 December a
+value on another roof no longer blocks it (see below). Responses commonly
 repeat a forwarded fact with the carrying email's date and `direct_request` role.
 For item `3352626143` (job `4b0b514d`), Membrane `VM Zinc membrane`, VCL `Aludex
 Max` and Decking `18mm` each verified at the forwarded 11 November 16:09 message,
@@ -1128,6 +1132,46 @@ published items keep failing for retry, retaining their last published outputs;
 invalid model responses, incomplete source reads and other failures are unchanged.
 Deploy the matching API, design worker and specification publisher; no migration,
 pipeline revision or environment-variable change is needed.
+
+**11 December verifier corrections.** Three evidence failures exhausted their
+attempts on 8–9 December because these items already had published AI Data, so
+final-attempt withholding did not apply:
+
+- *Inline image placeholders.* Excerpt matching now treats Outlook's `[cid:…]` and
+  the HTML reader's `[Image: cid:…]` as a space, in both the excerpt and the source,
+  so a quotation that omits one still verifies. A placeholder never joins two words,
+  and changed words still fail. Item `3420799943` (job `6327d6e9`) failed all three
+  attempts on unverified request notes; the final one quoted email text around such
+  a placeholder.
+- *Date-only copies on another roof.* A candidate rejected only for its request
+  timestamp is also `redundant` when it has a verified twin, every verified candidate
+  on its own roof scope states that value, and the field has no project-wide
+  (unscoped) candidate. Dates order values only within one roof and between a
+  selected roof and project-wide values, so its real date cannot change any
+  selection; values on other roofs remain a reviewable conflict. A project-wide
+  value, or another value on the same roof, still blocks. For item `3420694354`
+  (jobs `f1d76f61`, `7a9ba4b8`), Tapered Insulation `VIP` (L6) copied with the
+  forwarding email's date beside `Bauder PIR G16` on another roof blocked five of six
+  attempts, including both final attempts.
+- *Client identity from another message.* A Company logo (one Content-ID) that the
+  selected requester's own message embeds now also verifies when a colleague at the
+  requester's external organisation email domain reuses it; Contact never does, and
+  other domains' branding and free mailbox domains (for example `gmail.com`) stay
+  excluded. Separately, when a populated Company or Contact is cited
+  only by literal evidence that verification excludes as `Evidence does not belong to
+  the selected client request`, recovery withdraws the scalar, audited as `Verified
+  fact is not a current request` with `exclusionReason`, instead of failing every
+  attempt. Technical facts from unadopted attached context still fail for retry.
+  Company blocked all three attempts of item `3423712315` (job `0b5d0029`) because
+  the client's signature logo also appeared in one colleague's 5 August message.
+
+An offline replay of the four stored failure payloads now resolves each with only
+reviewable issues (Company verifies for `3423712315`). Across all 421 stored
+current-version item extractions nothing changed; of 39 recent failure payloads only
+these four and two more of the same patterns (jobs `4198ffad`, `c54aa618`) now
+resolve, and none newly blocks. This changes the verifier and extraction recovery
+only; `output-v22` is unchanged and no re-extraction is forced. Deploy the design
+worker, specification publisher and API together.
 
 The following prefix-only policy describes the earlier `output-v17` release; it
 is superseded by the generalized Phase 3 parser described above.
